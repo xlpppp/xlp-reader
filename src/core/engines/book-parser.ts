@@ -305,10 +305,16 @@ async function parseFoliateBook(
         import(/* @vite-ignore */ `${base}epub.js`),
         import(/* @vite-ignore */ `${base}vendor/zip.js`),
       ]);
+      // CRITICAL: Disable Web Workers in zip.js!
+      // Foliate's bundled zip.js defaults to useWebWorkers=true pointing to missing ./core/web-worker-wasm.js,
+      // which hangs forever in iOS WKWebView when decompressing META-INF/container.xml at 60%.
+      if (typeof zipMod.configure === 'function') {
+        zipMod.configure({ useWebWorkers: false });
+      }
       onProgress?.('正在读取 EPUB 压缩目录...', 35);
-      const reader = new zipMod.ZipReader(new zipMod.BlobReader(file));
+      const reader = new zipMod.ZipReader(new zipMod.BlobReader(file), { useWebWorkers: false });
       const entries = await reader.getEntries();
-      const map = new Map<string, { getData: (w: unknown) => Promise<unknown>; uncompressedSize?: number }>();
+      const map = new Map<string, { getData: (w: unknown, opts?: unknown) => Promise<unknown>; uncompressedSize?: number }>();
       for (const entry of entries) {
         map.set(entry.filename, entry);
       }
@@ -317,17 +323,18 @@ async function parseFoliateBook(
         loadText: async (name: string) => {
           const e = map.get(name);
           if (!e) return null;
-          return (await e.getData(new zipMod.TextWriter())) as string;
+          return (await e.getData(new zipMod.TextWriter(), { useWebWorkers: false })) as string;
         },
         loadBlob: async (name: string, type?: string) => {
           const e = map.get(name);
           if (!e) return null;
-          return (await e.getData(new zipMod.BlobWriter(type))) as Blob;
+          return (await e.getData(new zipMod.BlobWriter(type), { useWebWorkers: false })) as Blob;
         },
         getSize: (name: string) => map.get(name)?.uncompressedSize ?? 0,
       };
       onProgress?.('正在解析书籍元数据与目录...', 60);
       book = await new EPUB(loader).init();
+      onProgress?.('已读取元数据与目录', 75);
     } else {
       onProgress?.('正在解析 Kindle 电子书结构...', 45);
       const { MOBI } = await import(/* @vite-ignore */ `${base}mobi.js`);

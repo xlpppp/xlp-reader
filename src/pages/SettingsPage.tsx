@@ -460,7 +460,7 @@ export const SettingsPage: React.FC = () => {
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.2.0 · 兼容桌面扩展 S215 协议</p>
+        <p className="text-xs opacity-60">v1.2.1 · 兼容桌面扩展 S215 协议</p>
       </header>
 
       {/* Section Tabs */}
