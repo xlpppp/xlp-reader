@@ -1,0 +1,985 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Bookmark,
+  ChevronLeft,
+  ChevronRight,
+  Headphones,
+  List,
+  MessageSquareText,
+  Search,
+  Sparkles,
+  Type,
+  X,
+} from 'lucide-react';
+import mermaid from 'mermaid';
+import { useAppStore } from '../stores/app-store';
+import { parseBook } from '../core/engines/book-parser';
+import { runAiAnalysis, splitTextIntoSpeechSegments } from '../core/ai-tts/providers';
+import { FONT_OPTIONS, READER_THEMES } from '../i18n/themes';
+import { PdfReaderView } from '../components/PdfReaderView';
+import { hapticImpact } from '../core/platform/bridge';
+import type { ParsedBook, ReaderThemeId } from '../core/types';
+
+export const ReaderPage: React.FC = () => {
+  const {
+    openBookId,
+    books,
+    bookmarks,
+    annotations,
+    typography,
+    presets,
+    providers,
+    activeAiProviderId,
+    setOpenBookId,
+    getBookBytes,
+    updateProgress,
+    addBookmark,
+    removeBookmark,
+    addAnnotation,
+    removeAnnotation,
+    updateTypography,
+    applyPreset,
+    getProviderSecret,
+    setAudioQueue,
+    setAudioPlaying,
+    setActiveTab,
+    showToast,
+  } = useAppStore();
+
+  const book = useMemo(() => books.find((b) => b.id === openBookId) || null, [books, openBookId]);
+  const [parsed, setParsed] = useState<ParsedBook | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [chapterIdx, setChapterIdx] = useState(0);
+  const [showChrome, setShowChrome] = useState(true);
+  const [drawer, setDrawer] = useState<null | 'toc' | 'theme' | 'ai' | 'search'>(null);
+  const [tocTab, setTocTab] = useState<'chapters' | 'bookmarks' | 'notes'>('chapters');
+
+  // Search state
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // AI assistant state
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiReply, setAiReply] = useState<{ text: string; reasoning?: string } | null>(null);
+
+  // Selection highlight popup
+  const [selectedQuote, setSelectedQuote] = useState('');
+  const [noteInput, setNoteInput] = useState('');
+  const [showNoteDialog, setShowNoteDialog] = useState(false);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+
+  const activeTypography = useMemo(
+    () => ({ ...typography, ...(book?.bookTypography || {}) }),
+    [typography, book?.bookTypography]
+  );
+  const theme = READER_THEMES[activeTypography.theme] || READER_THEMES.paper;
+  const fontCss =
+    FONT_OPTIONS.find((f) => f.id === activeTypography.fontFamily)?.css || FONT_OPTIONS[1].css;
+
+  const bookBookmarks = useMemo(
+    () => bookmarks.filter((b) => b.bookId === book?.id),
+    [bookmarks, book?.id]
+  );
+  const bookAnnotations = useMemo(
+    () => annotations.filter((a) => a.bookId === book?.id),
+    [annotations, book?.id]
+  );
+
+  useEffect(() => {
+    if (!book) return;
+    let cancelled = false;
+    (async () => {
+      setLoading(true);
+      try {
+        const bytes = await getBookBytes(book.id);
+        if (!bytes) {
+          showToast('本地未找到该书原文件，请从文件源或备份重新下载');
+          setOpenBookId(null);
+          return;
+        }
+        const p = await parseBook(book.format, book.fileName, bytes);
+        if (cancelled) return;
+        setParsed(p);
+        const safeIdx = Math.min(
+          Math.max(0, book.progress?.chapterIndex || 0),
+          Math.max(0, p.chapters.length - 1)
+        );
+        setChapterIdx(safeIdx);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '打开书籍失败');
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [book?.id]);
+
+  // Render Mermaid diagrams in Markdown chapters
+  useEffect(() => {
+    const el = contentRef.current;
+    if (!el || !parsed || parsed.format !== 'md') return;
+    const nodes = el.querySelectorAll('.mermaid');
+    if (!nodes.length) return;
+    try {
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: theme.isDark ? 'dark' : 'default',
+        securityLevel: 'strict',
+      });
+      void mermaid.run({ nodes: nodes as unknown as ArrayLike<HTMLElement> });
+    } catch {
+      // ignore invalid diagram syntax
+    }
+  }, [parsed, chapterIdx, theme.isDark]);
+
+  // Restore scroll fraction on chapter change
+  useEffect(() => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller || !book || !parsed || parsed.format === 'pdf') return;
+    const frac =
+      book.progress?.chapterIndex === chapterIdx ? book.progress.chapterFraction || 0 : 0;
+    requestAnimationFrame(() => {
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      scroller.scrollTop = Math.round(maxScroll * frac);
+    });
+  }, [chapterIdx, parsed]);
+
+  if (!book) return null;
+
+  const currentChapter = parsed?.chapters[chapterIdx];
+  const totalChapters = parsed?.chapters.length || 1;
+
+  const saveChapterProgress = (idx: number, fraction: number) => {
+    const clampedFrac = Math.min(1, Math.max(0, fraction));
+    const overall = (idx + clampedFrac) / Math.max(1, totalChapters);
+    updateProgress(book.id, {
+      chapterIndex: idx,
+      chapterFraction: clampedFrac,
+      percent: Math.min(1, Math.max(0, overall)),
+    });
+  };
+
+  const goToChapter = (nextIdx: number) => {
+    if (!parsed) return;
+    const clamped = Math.min(Math.max(0, nextIdx), parsed.chapters.length - 1);
+    setChapterIdx(clamped);
+    saveChapterProgress(clamped, 0);
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    void hapticImpact('light');
+  };
+
+  const handleScroll = () => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller || !parsed || parsed.format === 'pdf') return;
+    const maxScroll = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
+    const frac = scroller.scrollTop / maxScroll;
+    saveChapterProgress(chapterIdx, frac);
+  };
+
+  const handleViewportTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    const sel = window.getSelection()?.toString().trim() || '';
+    if (sel.length > 0) {
+      setSelectedQuote(sel.slice(0, 400));
+      return;
+    }
+    setSelectedQuote('');
+
+    const target = e.target as HTMLElement;
+    if (target.closest('a, button, input, textarea, pre, code')) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = (e.clientX - rect.left) / rect.width;
+
+    if (activeTypography.tapToTurn && ratio < 0.28) {
+      const scroller = scrollContainerRef.current;
+      if (scroller && scroller.scrollTop > 20) {
+        scroller.scrollBy({ top: -(scroller.clientHeight * 0.85), behavior: 'smooth' });
+      } else if (chapterIdx > 0) {
+        goToChapter(chapterIdx - 1);
+      }
+      return;
+    }
+    if (activeTypography.tapToTurn && ratio > 0.72) {
+      const scroller = scrollContainerRef.current;
+      if (scroller && scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 20) {
+        scroller.scrollBy({ top: scroller.clientHeight * 0.85, behavior: 'smooth' });
+      } else if (chapterIdx < totalChapters - 1) {
+        goToChapter(chapterIdx + 1);
+      }
+      return;
+    }
+    setShowChrome((v) => !v);
+    if (drawer) setDrawer(null);
+  };
+
+  const handleAddBookmark = () => {
+    const scroller = scrollContainerRef.current;
+    const frac = scroller
+      ? scroller.scrollTop / Math.max(1, scroller.scrollHeight - scroller.clientHeight)
+      : 0;
+    addBookmark({
+      bookId: book.id,
+      chapterIndex: chapterIdx,
+      chapterFraction: frac,
+      page: book.progress.page,
+      label: currentChapter?.title || `第 ${(book.progress.page || 1)} 页`,
+      excerpt: (currentChapter?.text || book.title).slice(0, 120),
+    });
+    void hapticImpact('medium');
+    showToast('已添加书签');
+  };
+
+  const handleStartListen = () => {
+    if (!currentChapter?.text) {
+      showToast('当前章节暂无可朗读文本');
+      return;
+    }
+    const segments = splitTextIntoSpeechSegments(currentChapter.text, 380);
+    if (!segments.length) {
+      showToast('当前章节暂无可朗读文本');
+      return;
+    }
+    setAudioQueue(
+      segments.map((text, idx) => ({
+        id: `${book.id}:${chapterIdx}:${idx}`,
+        bookId: book.id,
+        bookTitle: book.title,
+        chapterIndex: chapterIdx,
+        chapterTitle: currentChapter.title,
+        segmentIndex: idx,
+        text,
+      })),
+      0
+    );
+    setAudioPlaying(true);
+    setOpenBookId(null);
+    setActiveTab('audio');
+    showToast(`已载入《${currentChapter.title}》共 ${segments.length} 段语音`);
+  };
+
+  const handleRunAi = async (customPrompt?: string) => {
+    const profile =
+      providers.find((p) => p.id === activeAiProviderId && p.purpose === 'ai') ||
+      providers.find((p) => p.purpose === 'ai');
+    if (!profile) {
+      showToast('请先在「设置 → AI 与语音」添加 AI 供应商配置');
+      return;
+    }
+    const apiKey = await getProviderSecret(profile.id);
+    if (!apiKey) {
+      showToast('该 AI 配置尚未保存 API Key，请前往设置填写');
+      return;
+    }
+    const excerpt = (selectedQuote || currentChapter?.text || '').slice(0, 6000);
+    const question = (customPrompt || aiPrompt).trim() || '请总结这一章节的核心内容与要点。';
+    setAiLoading(true);
+    setAiReply(null);
+    try {
+      const res = await runAiAnalysis({
+        profile,
+        apiKey,
+        userPrompt: `书名：《${book.title}》\n章节：${currentChapter?.title || ''}\n\n正文摘录：\n${excerpt}\n\n用户问题：${question}`,
+      });
+      setAiReply({ text: res.text, reasoning: res.reasoning });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'AI 分析失败');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || !parsed || parsed.format === 'pdf') return [];
+    const hits: Array<{ chapterIndex: number; title: string; snippet: string }> = [];
+    for (const ch of parsed.chapters) {
+      const idx = ch.text.toLowerCase().indexOf(q);
+      if (idx >= 0) {
+        hits.push({
+          chapterIndex: ch.index,
+          title: ch.title,
+          snippet: ch.text.slice(Math.max(0, idx - 30), idx + q.length + 60),
+        });
+      }
+      if (hits.length >= 60) break;
+    }
+    return hits;
+  }, [searchQuery, parsed]);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex flex-col select-text"
+      style={{ background: theme.bg, color: theme.text }}
+    >
+      {/* Top Floating Chrome */}
+      {showChrome && (
+        <header
+          className="fixed inset-x-0 top-0 z-30 pt-safe px-3 pb-2.5 flex items-center justify-between border-b backdrop-blur-xl transition-opacity"
+          style={{
+            background: theme.surface + 'e6',
+            borderColor: theme.border,
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setOpenBookId(null)}
+            className="p-2 rounded-full active:scale-90 transition"
+            aria-label="返回书架"
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+          <div className="flex-1 min-w-0 px-2 text-center">
+            <div className="text-xs font-semibold truncate">{book.title}</div>
+            <div className="text-[10px] opacity-65 truncate">
+              {parsed?.format === 'pdf'
+                ? `第 ${book.progress.page || 1} / ${book.progress.totalPages || '-'} 页`
+                : currentChapter?.title || ''}
+            </div>
+          </div>
+          <div className="flex items-center gap-0.5">
+            {parsed?.format !== 'pdf' && (
+              <button
+                type="button"
+                onClick={() => setDrawer(drawer === 'search' ? null : 'search')}
+                className="p-2 rounded-full"
+                aria-label="搜索"
+              >
+                <Search className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleAddBookmark}
+              className="p-2 rounded-full"
+              aria-label="添加书签"
+            >
+              <Bookmark className="w-4 h-4" />
+            </button>
+          </div>
+        </header>
+      )}
+
+      {/* Main Content Area */}
+      {loading ? (
+        <div className="flex-1 flex items-center justify-center text-sm opacity-65">
+          正在安全解析《{book.title}》...
+        </div>
+      ) : parsed?.format === 'pdf' && parsed.pdfBytes ? (
+        <PdfReaderView
+          bytes={parsed.pdfBytes}
+          initialPage={book.progress.page || 1}
+          theme={theme}
+          onPageChange={(page, total) => {
+            updateProgress(book.id, {
+              page,
+              totalPages: total,
+              percent: total > 0 ? page / total : 0,
+            });
+          }}
+          onToggleChrome={() => setShowChrome((v) => !v)}
+        />
+      ) : (
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          onClick={handleViewportTap}
+          className="flex-1 overflow-y-auto pt-20 pb-28"
+        >
+          <article
+            ref={contentRef}
+            className={`reader-prose mx-auto max-w-2xl ${activeTypography.textIndent ? 'indent-paragraphs' : ''}`}
+            style={
+              {
+                fontFamily: fontCss,
+                fontSize: `${activeTypography.fontSize}px`,
+                lineHeight: activeTypography.lineHeight,
+                paddingLeft: `${activeTypography.marginHorizontal}px`,
+                paddingRight: `${activeTypography.marginHorizontal}px`,
+                '--reader-para-spacing': `${activeTypography.paragraphSpacing}px`,
+              } as React.CSSProperties
+            }
+          >
+            {currentChapter?.html ? (
+              <div dangerouslySetInnerHTML={{ __html: currentChapter.html }} />
+            ) : (
+              <p>{currentChapter?.text}</p>
+            )}
+
+            {/* Chapter footer navigation */}
+            <div
+              className="mt-12 pt-6 border-t flex items-center justify-between text-xs"
+              style={{ borderColor: theme.border, color: theme.muted }}
+            >
+              <button
+                type="button"
+                disabled={chapterIdx <= 0}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  goToChapter(chapterIdx - 1);
+                }}
+                className="flex items-center gap-1 px-3 py-2 rounded-xl border disabled:opacity-30"
+                style={{ borderColor: theme.border }}
+              >
+                <ChevronLeft className="w-4 h-4" />
+                上一章
+              </button>
+              <span className="tabular-nums">
+                {chapterIdx + 1} / {totalChapters}
+              </span>
+              <button
+                type="button"
+                disabled={chapterIdx >= totalChapters - 1}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  goToChapter(chapterIdx + 1);
+                }}
+                className="flex items-center gap-1 px-3 py-2 rounded-xl border disabled:opacity-30"
+                style={{ borderColor: theme.border }}
+              >
+                下一章
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          </article>
+        </div>
+      )}
+
+      {/* Selection Floating Action Pill */}
+      {selectedQuote && (
+        <div
+          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3 py-2 rounded-full shadow-xl border backdrop-blur-md"
+          style={{ background: theme.surface, borderColor: theme.border }}
+        >
+          <button
+            type="button"
+            onClick={() => setShowNoteDialog(true)}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-600"
+          >
+            <MessageSquareText className="w-3.5 h-3.5" />
+            批注
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDrawer('ai');
+              void handleRunAi('请结合上下文解释这段选中的文字。');
+            }}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-sky-500/15 text-sky-600"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            问 AI
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedQuote('')}
+            className="p-1 opacity-60"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Annotation Input Modal */}
+      {showNoteDialog && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-4">
+          <div
+            className="w-full max-w-md rounded-3xl p-5 space-y-3 shadow-2xl"
+            style={{ background: theme.surface, color: theme.text }}
+          >
+            <h3 className="text-sm font-bold">添加阅读批注</h3>
+            <blockquote className="text-xs opacity-75 border-l-2 border-amber-500 pl-2.5 line-clamp-3">
+              {selectedQuote}
+            </blockquote>
+            <textarea
+              rows={3}
+              value={noteInput}
+              onChange={(e) => setNoteInput(e.target.value)}
+              placeholder="写下你的想法或笔记..."
+              className="w-full rounded-xl p-3 text-sm bg-black/5 dark:bg-white/5 outline-none"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowNoteDialog(false)}
+                className="px-4 py-2 rounded-full text-xs opacity-75"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  addAnnotation({
+                    bookId: book.id,
+                    chapterIndex: chapterIdx,
+                    chapterFraction: book.progress.chapterFraction || 0,
+                    quote: selectedQuote,
+                    note: noteInput.trim(),
+                    color: 'amber',
+                  });
+                  setNoteInput('');
+                  setSelectedQuote('');
+                  setShowNoteDialog(false);
+                  showToast('批注已保存');
+                }}
+                className="px-4 py-2 rounded-full text-xs font-semibold bg-amber-600 text-white"
+              >
+                保存批注
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Floating Toolbar */}
+      {showChrome && (
+        <footer
+          className="fixed inset-x-0 bottom-0 z-30 pb-safe pt-2 px-4 border-t backdrop-blur-xl"
+          style={{
+            background: theme.surface + 'ec',
+            borderColor: theme.border,
+          }}
+        >
+          {parsed?.format !== 'pdf' && totalChapters > 1 && (
+            <div className="flex items-center gap-3 mb-2">
+              <span className="text-[10px] tabular-nums opacity-65 w-10">
+                {Math.round((book.progress.percent || 0) * 100)}%
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={totalChapters - 1}
+                value={chapterIdx}
+                onChange={(e) => goToChapter(Number(e.target.value))}
+                className="flex-1 accent-amber-600"
+              />
+              <span className="text-[10px] tabular-nums opacity-65">
+                {chapterIdx + 1}/{totalChapters}
+              </span>
+            </div>
+          )}
+          <div className="grid grid-cols-4 gap-1 text-center">
+            <button
+              type="button"
+              onClick={() => setDrawer(drawer === 'toc' ? null : 'toc')}
+              className="flex flex-col items-center py-1.5 gap-1 text-[11px]"
+            >
+              <List className="w-5 h-5" />
+              <span>目录</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDrawer(drawer === 'theme' ? null : 'theme')}
+              className="flex flex-col items-center py-1.5 gap-1 text-[11px]"
+            >
+              <Type className="w-5 h-5" />
+              <span>排版</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDrawer(drawer === 'ai' ? null : 'ai')}
+              className="flex flex-col items-center py-1.5 gap-1 text-[11px]"
+            >
+              <Sparkles className="w-5 h-5" />
+              <span>AI 助手</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleStartListen}
+              className="flex flex-col items-center py-1.5 gap-1 text-[11px]"
+            >
+              <Headphones className="w-5 h-5" />
+              <span>听书</span>
+            </button>
+          </div>
+        </footer>
+      )}
+
+      {/* TOC / Bookmarks / Notes Drawer */}
+      {drawer === 'toc' && (
+        <div
+          className="fixed inset-x-0 bottom-0 z-40 max-h-[72vh] rounded-t-3xl border-t shadow-2xl flex flex-col pb-safe"
+          style={{ background: theme.surface, borderColor: theme.border }}
+        >
+          <div className="flex items-center justify-between px-5 py-3.5 border-b" style={{ borderColor: theme.border }}>
+            <div className="flex items-center gap-3 text-xs font-semibold">
+              {(['chapters', 'bookmarks', 'notes'] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setTocTab(tab)}
+                  className={`px-3 py-1 rounded-full ${
+                    tocTab === tab ? 'bg-amber-600 text-white' : 'opacity-65'
+                  }`}
+                >
+                  {tab === 'chapters'
+                    ? `目录 (${parsed?.chapters.length || 0})`
+                    : tab === 'bookmarks'
+                      ? `书签 (${bookBookmarks.length})`
+                      : `批注 (${bookAnnotations.length})`}
+                </button>
+              ))}
+            </div>
+            <button type="button" onClick={() => setDrawer(null)} className="p-1 opacity-70">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="overflow-y-auto p-3 space-y-1 flex-1">
+            {tocTab === 'chapters' &&
+              parsed?.chapters.map((ch) => (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => {
+                    goToChapter(ch.index);
+                    setDrawer(null);
+                  }}
+                  className={`w-full text-left px-3.5 py-2.5 rounded-xl text-sm flex items-center justify-between ${
+                    ch.index === chapterIdx ? 'bg-amber-500/15 font-semibold text-amber-600' : ''
+                  }`}
+                  style={{ paddingLeft: `${12 + (ch.level - 1) * 14}px` }}
+                >
+                  <span className="truncate">{ch.title}</span>
+                </button>
+              ))}
+
+            {tocTab === 'bookmarks' &&
+              (bookBookmarks.length === 0 ? (
+                <p className="text-center text-xs opacity-60 py-8">暂无书签，点击右上角书签图标即可添加</p>
+              ) : (
+                bookBookmarks.map((bm) => (
+                  <div
+                    key={bm.id}
+                    className="p-3 rounded-xl border flex items-start justify-between gap-2"
+                    style={{ borderColor: theme.border }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        goToChapter(bm.chapterIndex);
+                        setDrawer(null);
+                      }}
+                      className="text-left flex-1 min-w-0"
+                    >
+                      <div className="text-xs font-semibold truncate">{bm.label}</div>
+                      <div className="text-[11px] opacity-65 line-clamp-2 mt-0.5">{bm.excerpt}</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeBookmark(bm.id)}
+                      className="text-xs opacity-50 hover:text-red-500 p-1"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))
+              ))}
+
+            {tocTab === 'notes' &&
+              (bookAnnotations.length === 0 ? (
+                <p className="text-center text-xs opacity-60 py-8">长按选中正文文字即可添加批注</p>
+              ) : (
+                bookAnnotations.map((an) => (
+                  <div
+                    key={an.id}
+                    className="p-3 rounded-xl border space-y-1.5"
+                    style={{ borderColor: theme.border }}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <blockquote
+                        onClick={() => {
+                          goToChapter(an.chapterIndex);
+                          setDrawer(null);
+                        }}
+                        className="text-xs border-l-2 border-amber-500 pl-2 opacity-80 cursor-pointer line-clamp-3"
+                      >
+                        {an.quote}
+                      </blockquote>
+                      <button
+                        type="button"
+                        onClick={() => removeAnnotation(an.id)}
+                        className="opacity-50 hover:text-red-500 p-1"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {an.note && <p className="text-xs font-medium">{an.note}</p>}
+                  </div>
+                ))
+              ))}
+          </div>
+        </div>
+      )}
+
+      {/* Typography & Theme Drawer */}
+      {drawer === 'theme' && (
+        <div
+          className="fixed inset-x-0 bottom-0 z-40 rounded-t-3xl border-t shadow-2xl p-5 pb-safe space-y-5 max-h-[75vh] overflow-y-auto"
+          style={{ background: theme.surface, borderColor: theme.border }}
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-bold">排版与阅读主题</h3>
+            <button type="button" onClick={() => setDrawer(null)} className="p-1 opacity-70">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* 6 Theme Swatches */}
+          <div className="grid grid-cols-6 gap-2">
+            {(Object.keys(READER_THEMES) as ReaderThemeId[]).map((id) => {
+              const spec = READER_THEMES[id];
+              const active = activeTypography.theme === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => updateTypography({ theme: id })}
+                  className={`flex flex-col items-center gap-1 p-1.5 rounded-2xl border transition ${
+                    active ? 'border-amber-500 ring-2 ring-amber-500/30' : 'border-transparent'
+                  }`}
+                >
+                  <span
+                    className="w-8 h-8 rounded-full border shadow-inner"
+                    style={{ background: spec.bg, borderColor: spec.border }}
+                  />
+                  <span className="text-[10px] truncate w-full text-center">{spec.nameZh}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Font Size & Line Height */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span>字号 ({activeTypography.fontSize}px)</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateTypography({ fontSize: Math.max(13, activeTypography.fontSize - 1) })
+                  }
+                  className="px-3.5 py-1.5 rounded-xl border font-semibold"
+                  style={{ borderColor: theme.border }}
+                >
+                  A-
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateTypography({ fontSize: Math.min(30, activeTypography.fontSize + 1) })
+                  }
+                  className="px-3.5 py-1.5 rounded-xl border font-semibold"
+                  style={{ borderColor: theme.border }}
+                >
+                  A+
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between text-xs">
+              <span>行距 ({activeTypography.lineHeight.toFixed(2)})</span>
+              <input
+                type="range"
+                min={1.35}
+                max={2.25}
+                step={0.05}
+                value={activeTypography.lineHeight}
+                onChange={(e) => updateTypography({ lineHeight: Number(e.target.value) })}
+                className="w-40 accent-amber-600"
+              />
+            </div>
+
+            <div className="flex items-center justify-between text-xs">
+              <span>左右边距 ({activeTypography.marginHorizontal}px)</span>
+              <input
+                type="range"
+                min={12}
+                max={44}
+                step={2}
+                value={activeTypography.marginHorizontal}
+                onChange={(e) => updateTypography({ marginHorizontal: Number(e.target.value) })}
+                className="w-40 accent-amber-600"
+              />
+            </div>
+          </div>
+
+          {/* Font Family */}
+          <div className="grid grid-cols-2 gap-2">
+            {FONT_OPTIONS.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => updateTypography({ fontFamily: f.id })}
+                className={`px-3 py-2 rounded-xl border text-xs text-left ${
+                  activeTypography.fontFamily === f.id
+                    ? 'border-amber-500 bg-amber-500/10 font-semibold'
+                    : ''
+                }`}
+                style={{ borderColor: activeTypography.fontFamily === f.id ? undefined : theme.border }}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Toggles */}
+          <div className="flex items-center justify-between text-xs pt-1">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={activeTypography.textIndent}
+                onChange={(e) => updateTypography({ textIndent: e.target.checked })}
+                className="accent-amber-600"
+              />
+              首行缩进
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={activeTypography.tapToTurn}
+                onChange={(e) => updateTypography({ tapToTurn: e.target.checked })}
+                className="accent-amber-600"
+              />
+              点击左右翻页
+            </label>
+          </div>
+
+          {/* 5 Presets */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] opacity-65">快捷排版预设</div>
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              {presets.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyPreset(p.id)}
+                  className="px-3 py-1.5 rounded-full border text-xs shrink-0"
+                  style={{ borderColor: theme.border }}
+                >
+                  {p.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Search Drawer */}
+      {drawer === 'search' && (
+        <div
+          className="fixed inset-x-0 bottom-0 z-40 max-h-[70vh] rounded-t-3xl border-t shadow-2xl flex flex-col pb-safe"
+          style={{ background: theme.surface, borderColor: theme.border }}
+        >
+          <div className="flex items-center gap-2 px-4 py-3 border-b" style={{ borderColor: theme.border }}>
+            <Search className="w-4 h-4 opacity-60" />
+            <input
+              type="text"
+              autoFocus
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="全文搜索关键词..."
+              className="flex-1 bg-transparent text-sm outline-none"
+            />
+            <button type="button" onClick={() => setDrawer(null)} className="p-1 opacity-70">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="overflow-y-auto p-3 space-y-2 flex-1">
+            {searchResults.map((hit, idx) => (
+              <button
+                key={idx}
+                type="button"
+                onClick={() => {
+                  goToChapter(hit.chapterIndex);
+                  setDrawer(null);
+                }}
+                className="w-full text-left p-3 rounded-xl border text-xs space-y-1"
+                style={{ borderColor: theme.border }}
+              >
+                <div className="font-semibold text-amber-600">{hit.title}</div>
+                <div className="opacity-75 line-clamp-2">{hit.snippet}</div>
+              </button>
+            ))}
+            {searchQuery && searchResults.length === 0 && (
+              <div className="text-center text-xs opacity-60 py-8">未找到匹配内容</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* AI Assistant Drawer */}
+      {drawer === 'ai' && (
+        <div
+          className="fixed inset-x-0 bottom-0 z-40 max-h-[75vh] rounded-t-3xl border-t shadow-2xl flex flex-col pb-safe"
+          style={{ background: theme.surface, borderColor: theme.border }}
+        >
+          <div className="flex items-center justify-between px-5 py-3.5 border-b" style={{ borderColor: theme.border }}>
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-amber-500" />
+              <span className="text-sm font-bold">AI 阅读助手</span>
+            </div>
+            <button type="button" onClick={() => setDrawer(null)} className="p-1 opacity-70">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="p-4 space-y-3 overflow-y-auto flex-1">
+            <div className="flex flex-wrap gap-2">
+              {[
+                '总结本章核心要点',
+                '提炼关键人物与概念',
+                '用通俗语言解释难点',
+              ].map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => void handleRunAi(q)}
+                  disabled={aiLoading}
+                  className="px-3 py-1.5 rounded-full text-xs border"
+                  style={{ borderColor: theme.border }}
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={aiPrompt}
+                onChange={(e) => setAiPrompt(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && void handleRunAi()}
+                placeholder="输入问题（发送当前章摘录至已选 AI）..."
+                className="flex-1 px-3.5 py-2 rounded-xl border bg-transparent text-xs outline-none"
+                style={{ borderColor: theme.border }}
+              />
+              <button
+                type="button"
+                disabled={aiLoading}
+                onClick={() => void handleRunAi()}
+                className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {aiLoading ? '思考中...' : '发送'}
+              </button>
+            </div>
+            {aiReply && (
+              <div className="space-y-2.5 pt-2">
+                {aiReply.reasoning && (
+                  <details className="rounded-xl p-3 bg-black/5 dark:bg-white/5 text-xs">
+                    <summary className="cursor-pointer font-medium opacity-75">查看思维链</summary>
+                    <p className="mt-2 whitespace-pre-wrap opacity-70">{aiReply.reasoning}</p>
+                  </details>
+                )}
+                <div className="rounded-2xl p-3.5 bg-black/5 dark:bg-white/5 text-xs leading-relaxed whitespace-pre-wrap">
+                  {aiReply.text}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

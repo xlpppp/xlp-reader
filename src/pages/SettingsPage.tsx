@@ -1,0 +1,1047 @@
+import React, { useState } from 'react';
+import {
+  Cloud,
+  Cpu,
+  DownloadCloud,
+  Globe,
+  HardDriveUpload,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Volume2,
+} from 'lucide-react';
+import { useAppStore } from '../stores/app-store';
+import { createId } from '../core/crypto';
+import {
+  createRemoteAdapter,
+  fetchSeafileAuthToken,
+  MemosSource,
+} from '../core/sources/remote-sources';
+import {
+  listFullBackups,
+  projectPortableEntries,
+  restoreFullBackup,
+  runFullBackup,
+  syncMetadataJournal,
+  type BackupIndexEntry,
+} from '../core/sync/sync-engine';
+import {
+  CHINESE_VOICES,
+  defaultBaseUrlForProtocol,
+  RECOMMENDED_MODELS,
+  synthesizeSpeech,
+} from '../core/ai-tts/providers';
+import { readBinaryFile, writeBinaryFile } from '../core/platform/bridge';
+import type {
+  ProviderProfile,
+  RemoteSourceType,
+  SourceProfile,
+  SyncConflictItem,
+} from '../core/types';
+
+export const SettingsPage: React.FC = () => {
+  const {
+    deviceId,
+    locale,
+    appTheme,
+    books,
+    bookmarks,
+    annotations,
+    presets,
+    sources,
+    providers,
+    activeAiProviderId,
+    activeTtsProviderId,
+    syncConfig,
+    syncClock,
+    syncBaseline,
+    backupConfig,
+    setLocale,
+    setAppTheme,
+    saveSource,
+    deleteSource,
+    getSourceSecret,
+    saveProvider,
+    deleteProvider,
+    setActiveAiProvider,
+    setActiveTtsProvider,
+    getProviderSecret,
+    updateSyncConfig,
+    applySyncedEntries,
+    updateBackupConfig,
+    getBackupSecret,
+    applyRestoredSnapshot,
+    showToast,
+  } = useAppStore();
+
+  const [section, setSection] = useState<'general' | 'sources' | 'ai' | 'sync'>('general');
+
+  // New/Edit Source form
+  const [srcType, setSrcType] = useState<RemoteSourceType>('seafile');
+  const [srcName, setSrcName] = useState('');
+  const [srcUrl, setSrcUrl] = useState('');
+  const [srcRepoId, setSrcRepoId] = useState('');
+  const [srcRoot, setSrcRoot] = useState('/');
+  const [srcUser, setSrcUser] = useState('');
+  const [srcSecret, setSrcSecret] = useState('');
+  const [seafilePassword, setSeafilePassword] = useState('');
+  const [testingSrc, setTestingSrc] = useState(false);
+
+  // New Provider form
+  const [provPurpose, setProvPurpose] = useState<'ai' | 'tts'>('ai');
+  const [provProtocol, setProvProtocol] = useState<ProviderProfile['protocol']>('dashscope');
+  const [provName, setProvName] = useState('');
+  const [provUrl, setProvUrl] = useState(defaultBaseUrlForProtocol('dashscope'));
+  const [provModel, setProvModel] = useState('qwen-plus');
+  const [provVoice, setProvVoice] = useState('female-shaonv');
+  const [provKey, setProvKey] = useState('');
+  const [testingVoice, setTestingVoice] = useState(false);
+
+  // Sync & Backup state
+  const [syncing, setSyncing] = useState(false);
+  const [conflicts, setConflicts] = useState<SyncConflictItem[]>([]);
+  const [conflictChoices, setConflictChoices] = useState<Record<string, 'local' | 'remote'>>({});
+  const [backupSecretInput, setBackupSecretInput] = useState('');
+  const [backupList, setBackupList] = useState<BackupIndexEntry[]>([]);
+  const [backupBusy, setBackupBusy] = useState(false);
+
+  const handleExchangeSeafileToken = async () => {
+    if (!srcUrl.trim() || !srcUser.trim() || !seafilePassword) {
+      showToast('请填写 Seafile 地址、账号与密码');
+      return;
+    }
+    try {
+      const { token } = await fetchSeafileAuthToken({
+        baseUrl: srcUrl.trim(),
+        username: srcUser.trim(),
+        password: seafilePassword,
+      });
+      setSrcSecret(token);
+      setSeafilePassword('');
+      showToast('已换取 Seafile Token（密码已清空不保存）');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '换取 Token 失败');
+    }
+  };
+
+  const handleSaveSource = async () => {
+    if (!srcName.trim() || !srcUrl.trim()) {
+      showToast('请填写文件源名称和服务器地址');
+      return;
+    }
+    const profile: SourceProfile = {
+      id: createId('src'),
+      name: srcName.trim(),
+      type: srcType,
+      baseUrl: srcUrl.trim(),
+      repoId: srcType === 'seafile' ? srcRepoId.trim() : undefined,
+      rootPath: srcRoot.trim() || '/',
+      username: srcUser.trim() || undefined,
+      updatedAt: new Date().toISOString(),
+    };
+    await saveSource(profile, srcSecret);
+    setSrcName('');
+    setSrcUrl('');
+    setSrcRepoId('');
+    setSrcSecret('');
+    showToast('已保存文件源（凭据已存入安全存储）');
+  };
+
+  const handleTestSource = async (profile: SourceProfile) => {
+    setTestingSrc(true);
+    try {
+      const secret = await getSourceSecret(profile.id);
+      if (profile.type === 'memos') {
+        const list = await new MemosSource({ baseUrl: profile.baseUrl, token: secret }).list();
+        showToast(`连接成功！读取到 ${list.length} 条 Memo`);
+      } else {
+        const list = await createRemoteAdapter(profile, secret).list('/');
+        showToast(`连接成功！根目录共 ${list.length} 项`);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '连接测试失败');
+    } finally {
+      setTestingSrc(false);
+    }
+  };
+
+  const handleReuseKey = async (fromProviderId: string) => {
+    if (!fromProviderId) return;
+    const key = await getProviderSecret(fromProviderId);
+    if (key) {
+      setProvKey(key);
+      showToast('已复用该配置的 API Key');
+    } else {
+      showToast('所选配置未保存 API Key');
+    }
+  };
+
+  const handleSaveProvider = async () => {
+    if (!provName.trim() || !provModel.trim()) {
+      showToast('请填写配置名称和模型名称');
+      return;
+    }
+    const profile: ProviderProfile = {
+      id: createId('prov'),
+      name: provName.trim(),
+      purpose: provPurpose,
+      protocol: provProtocol,
+      baseUrl: provUrl.trim() || defaultBaseUrlForProtocol(provProtocol),
+      model: provModel.trim(),
+      voice: provPurpose === 'tts' ? provVoice : undefined,
+      speed: 1.0,
+      format: 'mp3',
+      updatedAt: new Date().toISOString(),
+    };
+    await saveProvider(profile, provKey);
+    setProvName('');
+    setProvKey('');
+    showToast('已保存 AI / 语音配置');
+  };
+
+  const handlePreviewVoice = async () => {
+    if (provPurpose !== 'tts') return;
+    setTestingVoice(true);
+    try {
+      const result = await synthesizeSpeech({
+        profile: {
+          id: 'preview',
+          name: 'preview',
+          purpose: 'tts',
+          protocol: provProtocol,
+          baseUrl: provUrl.trim() || defaultBaseUrlForProtocol(provProtocol),
+          model: provModel.trim(),
+          voice: provVoice,
+          speed: 1.0,
+          format: 'mp3',
+          updatedAt: new Date().toISOString(),
+        },
+        apiKey: provKey,
+        text: '你好，这是 Xlp Reader 移动端语音试听测试。',
+      });
+      const copy = new Uint8Array(result.bytes.byteLength);
+      copy.set(result.bytes);
+      const url = URL.createObjectURL(new Blob([copy], { type: result.mimeType }));
+      const audio = new Audio(url);
+      audio.onended = () => URL.revokeObjectURL(url);
+      await audio.play();
+      showToast('试听成功');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '语音试听失败');
+    } finally {
+      setTestingVoice(false);
+    }
+  };
+
+  const handleRunSync = async (resolved?: Record<string, 'local' | 'remote'>) => {
+    const src = sources.find((s) => s.id === syncConfig.sourceId && s.type !== 'memos');
+    if (!src) {
+      showToast('请先选择一个 Seafile 或 WebDAV 文件源作为同步目标');
+      return;
+    }
+    setSyncing(true);
+    try {
+      const secret = await getSourceSecret(src.id);
+      const adapter = createRemoteAdapter(src, secret);
+      const localEntries = projectPortableEntries(
+        { deviceId, books, bookmarks, annotations, presets },
+        {
+          progress: syncConfig.syncProgress,
+          bookmarks: syncConfig.syncBookmarks,
+          annotations: syncConfig.syncAnnotations,
+          classifications: syncConfig.syncClassifications,
+          presets: syncConfig.syncPresets,
+        }
+      );
+
+      const { result, mergedEntries, nextClock } = await syncMetadataJournal({
+        adapter,
+        directory: syncConfig.syncDir,
+        deviceId,
+        localEntries,
+        baselineClock: syncClock,
+        baselineEntries: syncBaseline,
+        resolvedChoices: resolved,
+      });
+
+      if (result.conflicts.length > 0) {
+        setConflicts(result.conflicts);
+        showToast(`检测到 ${result.conflicts.length} 项并发冲突，请手工选择保留版本`);
+      } else {
+        setConflicts([]);
+        setConflictChoices({});
+        applySyncedEntries(mergedEntries, nextClock);
+        showToast(`同步完成：拉取 ${result.pulled} 项，推送 ${result.pushed} 项`);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '同步失败');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const getBackupAdapter = async () => {
+    if (!backupConfig.baseUrl) throw new Error('请先填写备份源地址');
+    const secret = backupSecretInput.trim() || (await getBackupSecret());
+    if (backupSecretInput.trim()) {
+      await updateBackupConfig({}, backupSecretInput.trim());
+    }
+    return createRemoteAdapter(
+      {
+        id: '__backup__',
+        name: 'Backup',
+        type: backupConfig.type,
+        baseUrl: backupConfig.baseUrl,
+        repoId: backupConfig.repoId,
+        rootPath: backupConfig.rootPath,
+        username: backupConfig.username,
+        updatedAt: '',
+      },
+      secret
+    );
+  };
+
+  const handleFullBackupNow = async () => {
+    setBackupBusy(true);
+    try {
+      const adapter = await getBackupAdapter();
+      const secrets: Record<string, string> = {};
+      for (const s of sources) {
+        const sec = await getSourceSecret(s.id);
+        if (sec) secrets[`source:${s.id}`] = sec;
+      }
+      for (const p of providers) {
+        const sec = await getProviderSecret(p.id);
+        if (sec) secrets[`provider:${p.id}`] = sec;
+      }
+      const entry = await runFullBackup({
+        adapter,
+        config: backupConfig,
+        snapshot: {
+          schema: 1,
+          app: 'xlp-reader-mobile',
+          createdAt: new Date().toISOString(),
+          books,
+          bookmarks,
+          annotations,
+          presets,
+          sources,
+          providers,
+          secrets,
+        },
+        readBookBytes: (id) => readBinaryFile(`books/${id}.bin`),
+      });
+      await updateBackupConfig({ lastBackupAt: entry.createdAt });
+      showToast(`全量备份成功：${entry.fileName}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '全量备份失败');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleListBackups = async () => {
+    setBackupBusy(true);
+    try {
+      const adapter = await getBackupAdapter();
+      const list = await listFullBackups(adapter, backupConfig.backupDir);
+      setBackupList(list);
+      showToast(`共发现 ${list.length} 个云端备份快照`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '读取备份列表失败');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreSnapshot = async (fileName: string) => {
+    if (!window.confirm(`确认从快照 ${fileName} 恢复书架、进度与配置？`)) return;
+    setBackupBusy(true);
+    try {
+      const adapter = await getBackupAdapter();
+      const { snapshot, downloadedBooks } = await restoreFullBackup({
+        adapter,
+        backupDir: backupConfig.backupDir,
+        fileName,
+        hasBookBytes: async (id) => (await readBinaryFile(`books/${id}.bin`)) !== null,
+        writeBookBytes: (id, bytes) => writeBinaryFile(`books/${id}.bin`, bytes),
+      });
+      await applyRestoredSnapshot(snapshot);
+      showToast(`恢复完成！共合并 ${snapshot.books?.length || 0} 本书，下载原书 ${downloadedBooks} 本`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '恢复备份失败');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-[#f6f5f0] dark:bg-[#111214] text-[#1c1b18] dark:text-[#eceae4]">
+      <header className="pt-safe px-5 pb-3">
+        <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
+        <p className="text-xs text-neutral-500">v1.0.0 · 兼容桌面扩展 S215 协议</p>
+      </header>
+
+      {/* Section Tabs */}
+      <div className="px-5 pb-3 flex items-center gap-2 overflow-x-auto">
+        {(
+          [
+            { id: 'general', label: '外观与语言', icon: Globe },
+            { id: 'sources', label: '远程文件源', icon: Cloud },
+            { id: 'ai', label: 'AI 与语音', icon: Cpu },
+            { id: 'sync', label: '同步与备份', icon: RefreshCw },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = section === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSection(tab.id)}
+              className={`flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-medium shrink-0 transition ${
+                active
+                  ? 'bg-neutral-900 text-white dark:bg-amber-500 dark:text-neutral-950'
+                  : 'bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      <main className="flex-1 overflow-y-auto px-5 pb-28 space-y-4">
+        {/* General */}
+        {section === 'general' && (
+          <div className="space-y-4">
+            <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-medium">界面语言</span>
+                <div className="flex gap-1.5">
+                  {(['zh-CN', 'en'] as const).map((l) => (
+                    <button
+                      key={l}
+                      type="button"
+                      onClick={() => setLocale(l)}
+                      className={`px-3 py-1 rounded-lg text-xs ${
+                        locale === l ? 'bg-amber-600 text-white' : 'bg-black/5 dark:bg-white/10'
+                      }`}
+                    >
+                      {l === 'zh-CN' ? '简体中文' : 'English'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between pt-2 border-t border-black/5 dark:border-white/10">
+                <span className="text-sm font-medium">外观模式</span>
+                <div className="flex gap-1.5">
+                  {(['system', 'light', 'dark'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setAppTheme(m)}
+                      className={`px-3 py-1 rounded-lg text-xs ${
+                        appTheme === m ? 'bg-amber-600 text-white' : 'bg-black/5 dark:bg-white/10'
+                      }`}
+                    >
+                      {m === 'system' ? '跟随系统' : m === 'light' ? '浅色' : '深色'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+
+            <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 text-xs text-neutral-500 space-y-1.5">
+              <div className="font-semibold text-neutral-800 dark:text-neutral-200">设备标识与安全</div>
+              <div>设备 ID：<span className="font-mono">{deviceId}</span></div>
+              <div>书库与原书文件持久化于 App 沙盒文件系统（不受 iOS Web 缓存清理影响），所有 Token/API Key 存于原生安全凭据存储。</div>
+            </section>
+          </div>
+        )}
+
+        {/* Remote File Sources */}
+        {section === 'sources' && (
+          <div className="space-y-4">
+            <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
+              <h2 className="text-sm font-bold">添加远程文件源</h2>
+              <div className="grid grid-cols-3 gap-2">
+                {(['seafile', 'webdav', 'memos'] as const).map((tp) => (
+                  <button
+                    key={tp}
+                    type="button"
+                    onClick={() => setSrcType(tp)}
+                    className={`py-2 rounded-xl text-xs font-semibold border ${
+                      srcType === tp
+                        ? 'border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-black/10 dark:border-white/10'
+                    }`}
+                  >
+                    {tp.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={srcName}
+                onChange={(e) => setSrcName(e.target.value)}
+                placeholder="显示名称（如：家里 Seafile 书库）"
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              />
+              <input
+                type="url"
+                value={srcUrl}
+                onChange={(e) => setSrcUrl(e.target.value)}
+                placeholder="服务器 HTTPS 地址（如 https://cloud.example.com）"
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              />
+              {srcType === 'seafile' && (
+                <>
+                  <input
+                    type="text"
+                    value={srcRepoId}
+                    onChange={(e) => setSrcRepoId(e.target.value)}
+                    placeholder="Seafile 资料库 Repo ID (UUID)"
+                    className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={srcUser}
+                      onChange={(e) => setSrcUser(e.target.value)}
+                      placeholder="账号（换 Token 用）"
+                      className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    />
+                    <input
+                      type="password"
+                      value={seafilePassword}
+                      onChange={(e) => setSeafilePassword(e.target.value)}
+                      placeholder="密码（不保存）"
+                      className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleExchangeSeafileToken()}
+                    className="w-full py-2 rounded-xl bg-sky-600/15 text-sky-700 dark:text-sky-300 text-xs font-semibold"
+                  >
+                    使用账号密码一次性换取 Token
+                  </button>
+                </>
+              )}
+              {srcType === 'webdav' && (
+                <input
+                  type="text"
+                  value={srcUser}
+                  onChange={(e) => setSrcUser(e.target.value)}
+                  placeholder="WebDAV 用户名"
+                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+              )}
+              <input
+                type="password"
+                value={srcSecret}
+                onChange={(e) => setSrcSecret(e.target.value)}
+                placeholder={
+                  srcType === 'webdav' ? 'WebDAV 密码' : srcType === 'memos' ? 'Memos Access Token (PAT)' : 'Seafile API Token'
+                }
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              />
+              {srcType !== 'memos' && (
+                <input
+                  type="text"
+                  value={srcRoot}
+                  onChange={(e) => setSrcRoot(e.target.value)}
+                  placeholder="根目录路径（默认 /）"
+                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+              )}
+              <button
+                type="button"
+                onClick={() => void handleSaveSource()}
+                className="w-full py-2.5 rounded-xl bg-amber-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                保存文件源
+              </button>
+            </section>
+
+            {/* Existing Sources */}
+            <div className="space-y-2">
+              {sources.map((s) => (
+                <div
+                  key={s.id}
+                  className="p-3.5 rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold truncate">{s.name}</div>
+                    <div className="text-[11px] text-neutral-500 truncate">
+                      {s.type.toUpperCase()} · {s.baseUrl}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={testingSrc}
+                      onClick={() => void handleTestSource(s)}
+                      className="px-2.5 py-1.5 rounded-lg bg-black/5 dark:bg-white/10 text-xs"
+                    >
+                      测试
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void deleteSource(s.id)}
+                      className="p-1.5 text-neutral-400 hover:text-red-500"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* AI & TTS Providers */}
+        {section === 'ai' && (
+          <div className="space-y-4">
+            <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
+              <h2 className="text-sm font-bold">新增 AI / 语音合成配置</h2>
+              <div className="grid grid-cols-2 gap-2">
+                {(['ai', 'tts'] as const).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => {
+                      setProvPurpose(p);
+                      const defaultProto = p === 'ai' ? 'dashscope' : 'dashscope-minimax';
+                      setProvProtocol(defaultProto);
+                      setProvUrl(defaultBaseUrlForProtocol(defaultProto));
+                      setProvModel(RECOMMENDED_MODELS[defaultProto][0]);
+                      setProvVoice(CHINESE_VOICES[defaultProto]?.[0]?.id || '');
+                    }}
+                    className={`py-2 rounded-xl text-xs font-semibold border ${
+                      provPurpose === p
+                        ? 'border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-black/10 dark:border-white/10'
+                    }`}
+                  >
+                    {p === 'ai' ? '文本分析 AI' : '语音合成 TTS'}
+                  </button>
+                ))}
+              </div>
+
+              <select
+                value={provProtocol}
+                onChange={(e) => {
+                  const proto = e.target.value as ProviderProfile['protocol'];
+                  setProvProtocol(proto);
+                  setProvUrl(defaultBaseUrlForProtocol(proto));
+                  setProvModel(RECOMMENDED_MODELS[proto]?.[0] || '');
+                  setProvVoice(CHINESE_VOICES[proto]?.[0]?.id || '');
+                }}
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              >
+                {provPurpose === 'ai' ? (
+                  <>
+                    <option value="dashscope">阿里云百炼 (Qwen4 / Qwen-Plus)</option>
+                    <option value="deepseek">DeepSeek 原生 (含思维链)</option>
+                    <option value="gemini">Google Gemini</option>
+                    <option value="openai">OpenAI 兼容接口</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="dashscope-minimax">阿里云百炼 MiniMax (speech-2.8-turbo/hd)</option>
+                    <option value="dashscope-cosyvoice">阿里云百炼 CosyVoice</option>
+                    <option value="dashscope-qwen-tts">阿里云百炼 Qwen3-TTS</option>
+                    <option value="openai-tts">OpenAI 兼容 / 本地大模型 TTS</option>
+                    <option value="system">本机系统语音 (免费离线)</option>
+                  </>
+                )}
+              </select>
+
+              <input
+                type="text"
+                value={provName}
+                onChange={(e) => setProvName(e.target.value)}
+                placeholder="配置名称（如：百炼 MiniMax 听书）"
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              />
+
+              {provProtocol !== 'system' && (
+                <input
+                  type="url"
+                  value={provUrl}
+                  onChange={(e) => setProvUrl(e.target.value)}
+                  placeholder="API Base URL"
+                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+              )}
+
+              <div className="space-y-1">
+                <input
+                  type="text"
+                  value={provModel}
+                  onChange={(e) => setProvModel(e.target.value)}
+                  placeholder="模型名称"
+                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {(RECOMMENDED_MODELS[provProtocol] || []).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setProvModel(m)}
+                      className="px-2 py-0.5 rounded-md bg-black/5 dark:bg-white/10 text-[10px]"
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {provPurpose === 'tts' && (CHINESE_VOICES[provProtocol]?.length || 0) > 0 && (
+                <select
+                  value={provVoice}
+                  onChange={(e) => setProvVoice(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                >
+                  {CHINESE_VOICES[provProtocol].map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {provProtocol !== 'system' && (
+                <div className="space-y-2">
+                  {providers.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <KeyRound className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <select
+                        defaultValue=""
+                        onChange={(e) => void handleReuseKey(e.target.value)}
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-amber-500/10 text-xs outline-none"
+                      >
+                        <option value="">从已有配置一键复用 API Key...</option>
+                        {providers.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            复用「{p.name}」的密钥
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <input
+                    type="password"
+                    value={provKey}
+                    onChange={(e) => setProvKey(e.target.value)}
+                    placeholder="API Key（存入原生安全存储）"
+                    className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  />
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                {provPurpose === 'tts' && provProtocol !== 'system' && (
+                  <button
+                    type="button"
+                    disabled={testingVoice}
+                    onClick={() => void handlePreviewVoice()}
+                    className="px-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/10 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Volume2 className="w-4 h-4" />
+                    {testingVoice ? '试听中...' : '试听音色'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleSaveProvider()}
+                  className="flex-1 py-2.5 rounded-xl bg-amber-600 text-white text-xs font-semibold"
+                >
+                  保存配置
+                </button>
+              </div>
+            </section>
+
+            {/* Saved Providers */}
+            <div className="space-y-2">
+              {providers.map((p) => {
+                const isActive =
+                  (p.purpose === 'ai' && activeAiProviderId === p.id) ||
+                  (p.purpose === 'tts' && activeTtsProviderId === p.id);
+                return (
+                  <div
+                    key={p.id}
+                    className="p-3.5 rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold truncate">
+                        {p.name}{' '}
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10 uppercase">
+                          {p.purpose}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-neutral-500 truncate">
+                        {p.protocol} · {p.model} {p.voice ? `· ${p.voice}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          p.purpose === 'ai' ? setActiveAiProvider(p.id) : setActiveTtsProvider(p.id)
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-xs ${
+                          isActive ? 'bg-amber-600 text-white' : 'bg-black/5 dark:bg-white/10'
+                        }`}
+                      >
+                        {isActive ? '使用中' : '设为默认'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteProvider(p.id)}
+                        className="p-1.5 text-neutral-400 hover:text-red-500"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Sync & Full Backup */}
+        {section === 'sync' && (
+          <div className="space-y-4">
+            {/* Incremental Journal Sync */}
+            <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold">跨端增量同步（进度 / 书签 / 批注）</h2>
+                {syncConfig.lastSyncedAt && (
+                  <span className="text-[10px] text-neutral-500">
+                    上次：{syncConfig.lastSyncedAt.slice(0, 16).replace('T', ' ')}
+                  </span>
+                )}
+              </div>
+              <select
+                value={syncConfig.sourceId}
+                onChange={(e) => updateSyncConfig({ sourceId: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              >
+                <option value="">选择同步用远程文件源 (Seafile / WebDAV)...</option>
+                {sources
+                  .filter((s) => s.type !== 'memos')
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.type.toUpperCase()})
+                    </option>
+                  ))}
+              </select>
+              <input
+                type="text"
+                value={syncConfig.syncDir}
+                onChange={(e) => updateSyncConfig({ syncDir: e.target.value })}
+                placeholder="专用同步目录（如 /xlp-reader-sync）"
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              />
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                {(
+                  [
+                    ['syncProgress', '阅读进度'],
+                    ['syncBookmarks', '书签'],
+                    ['syncAnnotations', '批注笔记'],
+                    ['syncClassifications', '收藏与分类'],
+                    ['syncPresets', '排版预设'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label key={key} className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={syncConfig[key]}
+                      onChange={(e) => updateSyncConfig({ [key]: e.target.checked })}
+                      className="accent-amber-600"
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() => void handleRunSync()}
+                className="w-full py-2.5 rounded-xl bg-amber-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? '正在同步...' : '立即执行跨端增量同步'}
+              </button>
+
+              {/* Conflict Resolution UI */}
+              {conflicts.length > 0 && (
+                <div className="pt-3 border-t border-black/10 dark:border-white/10 space-y-2.5">
+                  <div className="text-xs font-bold text-rose-500">
+                    发现 {conflicts.length} 项并发冲突，请手工选择保留版本：
+                  </div>
+                  {conflicts.map((c) => (
+                    <div
+                      key={c.key}
+                      className="p-3 rounded-xl bg-black/5 dark:bg-white/5 text-xs space-y-2"
+                    >
+                      <div className="font-mono text-[11px] truncate">{c.key}</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConflictChoices((prev) => ({ ...prev, [c.key]: 'local' }))
+                          }
+                          className={`p-2 rounded-lg border text-left ${
+                            conflictChoices[c.key] === 'local'
+                              ? 'border-amber-500 bg-amber-500/15'
+                              : 'border-black/10 dark:border-white/10'
+                          }`}
+                        >
+                          <div className="font-semibold">保留本机</div>
+                          <div className="text-[10px] opacity-70 truncate">
+                            {JSON.stringify(c.localValue)}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConflictChoices((prev) => ({ ...prev, [c.key]: 'remote' }))
+                          }
+                          className={`p-2 rounded-lg border text-left ${
+                            conflictChoices[c.key] === 'remote'
+                              ? 'border-amber-500 bg-amber-500/15'
+                              : 'border-black/10 dark:border-white/10'
+                          }`}
+                        >
+                          <div className="font-semibold">采用远端</div>
+                          <div className="text-[10px] opacity-70 truncate">
+                            {JSON.stringify(c.remoteValue)}
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={conflicts.some((c) => !conflictChoices[c.key])}
+                    onClick={() => void handleRunSync(conflictChoices)}
+                    className="w-full py-2 rounded-xl bg-rose-600 text-white text-xs font-semibold disabled:opacity-40"
+                  >
+                    确认冲突选择并完成同步
+                  </button>
+                </div>
+              )}
+            </section>
+
+            {/* Full Backup & Restore (Desktop S208 Compatible) */}
+            <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
+              <h2 className="text-sm font-bold">全量备份与一键恢复（互通桌面扩展 S208）</h2>
+              <div className="grid grid-cols-2 gap-2">
+                {(['seafile', 'webdav'] as const).map((tp) => (
+                  <button
+                    key={tp}
+                    type="button"
+                    onClick={() => void updateBackupConfig({ type: tp })}
+                    className={`py-1.5 rounded-xl text-xs font-semibold border ${
+                      backupConfig.type === tp
+                        ? 'border-amber-500 bg-amber-500/10'
+                        : 'border-black/10 dark:border-white/10'
+                    }`}
+                  >
+                    {tp.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="url"
+                value={backupConfig.baseUrl}
+                onChange={(e) => void updateBackupConfig({ baseUrl: e.target.value })}
+                placeholder="备份服务器 HTTPS 地址"
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              />
+              {backupConfig.type === 'seafile' ? (
+                <input
+                  type="text"
+                  value={backupConfig.repoId}
+                  onChange={(e) => void updateBackupConfig({ repoId: e.target.value })}
+                  placeholder="Seafile Repo ID (UUID)"
+                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+              ) : (
+                <input
+                  type="text"
+                  value={backupConfig.username}
+                  onChange={(e) => void updateBackupConfig({ username: e.target.value })}
+                  placeholder="WebDAV 用户名"
+                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+              )}
+              <input
+                type="password"
+                value={backupSecretInput}
+                onChange={(e) => setBackupSecretInput(e.target.value)}
+                placeholder="Token / 密码（留空则使用已保存凭据）"
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              />
+              <input
+                type="text"
+                value={backupConfig.backupDir}
+                onChange={(e) => void updateBackupConfig({ backupDir: e.target.value })}
+                placeholder="备份目录（默认 /xlp-reader-backup）"
+                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={backupBusy}
+                  onClick={() => void handleFullBackupNow()}
+                  className="py-2.5 rounded-xl bg-neutral-900 dark:bg-amber-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                >
+                  <HardDriveUpload className="w-4 h-4" />
+                  立即全量备份
+                </button>
+                <button
+                  type="button"
+                  disabled={backupBusy}
+                  onClick={() => void handleListBackups()}
+                  className="py-2.5 rounded-xl bg-black/5 dark:bg-white/10 text-xs font-semibold flex items-center justify-center gap-1.5"
+                >
+                  <DownloadCloud className="w-4 h-4" />
+                  查看云端快照
+                </button>
+              </div>
+              {backupList.length > 0 && (
+                <div className="space-y-1.5 pt-2">
+                  {backupList.map((item) => (
+                    <div
+                      key={item.fileName}
+                      className="flex items-center justify-between p-2.5 rounded-xl bg-black/5 dark:bg-white/5 text-xs"
+                    >
+                      <span className="font-mono truncate pr-2">{item.fileName}</span>
+                      <button
+                        type="button"
+                        disabled={backupBusy}
+                        onClick={() => void handleRestoreSnapshot(item.fileName)}
+                        className="px-2.5 py-1 rounded-lg bg-amber-600 text-white shrink-0"
+                      >
+                        一键恢复
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};

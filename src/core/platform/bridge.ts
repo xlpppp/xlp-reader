@@ -1,0 +1,358 @@
+import { Capacitor, CapacitorHttp, registerPlugin } from '@capacitor/core';
+import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Preferences } from '@capacitor/preferences';
+import { Haptics, ImpactStyle } from '@capacitor/haptics';
+import { base64ToBytes, bytesToBase64 } from '../crypto';
+
+interface NativeKeychainPlugin {
+  get(options: { key: string }): Promise<{ value: string | null }>;
+  set(options: { key: string; value: string }): Promise<void>;
+  remove(options: { key: string }): Promise<void>;
+}
+
+const NativeKeychain = registerPlugin<NativeKeychainPlugin>('XlpKeychain');
+
+export function isNative(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
+export function getPlatform(): 'ios' | 'android' | 'web' {
+  try {
+    const p = Capacitor.getPlatform();
+    if (p === 'ios' || p === 'android') return p;
+    return 'web';
+  } catch {
+    return 'web';
+  }
+}
+
+export async function hapticImpact(style: 'light' | 'medium' = 'light'): Promise<void> {
+  if (!isNative()) return;
+  try {
+    await Haptics.impact({
+      style: style === 'medium' ? ImpactStyle.Medium : ImpactStyle.Light,
+    });
+  } catch {
+    // Ignore unsupported devices
+  }
+}
+
+// ---------- KV Storage (UserDefaults / SharedPreferences / localStorage) ----------
+
+export async function readKv(key: string): Promise<string | null> {
+  if (isNative()) {
+    const { value } = await Preferences.get({ key });
+    return value;
+  }
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export async function writeKv(key: string, value: string): Promise<void> {
+  if (isNative()) {
+    await Preferences.set({ key, value });
+    return;
+  }
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota errors in fallback mode
+  }
+}
+
+export async function removeKv(key: string): Promise<void> {
+  if (isNative()) {
+    await Preferences.remove({ key });
+    return;
+  }
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+// ---------- Secure Secrets (iOS Keychain / Android Preferences / Web isolated prefix) ----------
+
+const SECRET_PREFIX = 'xlp-local-secrets-v1:';
+
+export async function readSecret(scope: string, id: string): Promise<string> {
+  const fullKey = `${SECRET_PREFIX}${scope}:${id}`;
+  if (getPlatform() === 'ios') {
+    try {
+      const res = await NativeKeychain.get({ key: fullKey });
+      return res?.value || '';
+    } catch {
+      // Fallback to native Preferences if plugin unavailable
+    }
+  }
+  return (await readKv(fullKey)) || '';
+}
+
+export async function writeSecret(scope: string, id: string, secret: string): Promise<void> {
+  const fullKey = `${SECRET_PREFIX}${scope}:${id}`;
+  const trimmed = secret.trim();
+  if (!trimmed) {
+    await removeSecret(scope, id);
+    return;
+  }
+  if (getPlatform() === 'ios') {
+    try {
+      await NativeKeychain.set({ key: fullKey, value: trimmed });
+      return;
+    } catch {
+      // Fallback
+    }
+  }
+  await writeKv(fullKey, trimmed);
+}
+
+export async function removeSecret(scope: string, id: string): Promise<void> {
+  const fullKey = `${SECRET_PREFIX}${scope}:${id}`;
+  if (getPlatform() === 'ios') {
+    try {
+      await NativeKeychain.remove({ key: fullKey });
+      return;
+    } catch {
+      // Fallback
+    }
+  }
+  await removeKv(fullKey);
+}
+
+// ---------- Binary File Storage (App Sandbox Filesystem / Web IndexedDB) ----------
+
+const IDB_NAME = 'xlp-reader-blobs-v1';
+const IDB_STORE = 'files';
+
+function openBlobDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+  });
+}
+
+export async function writeBinaryFile(relPath: string, bytes: Uint8Array): Promise<void> {
+  const clean = relPath.replace(/^\/+/, '');
+  if (isNative()) {
+    await Filesystem.writeFile({
+      path: `xlp-reader/${clean}`,
+      data: bytesToBase64(bytes),
+      directory: Directory.Data,
+      recursive: true,
+    });
+    return;
+  }
+  const db = await openBlobDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(bytes, clean);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('IndexedDB write failed'));
+  });
+}
+
+export async function readBinaryFile(relPath: string): Promise<Uint8Array | null> {
+  const clean = relPath.replace(/^\/+/, '');
+  if (isNative()) {
+    try {
+      const res = await Filesystem.readFile({
+        path: `xlp-reader/${clean}`,
+        directory: Directory.Data,
+      });
+      if (typeof res.data === 'string') {
+        return base64ToBytes(res.data);
+      }
+      if (res.data instanceof Blob) {
+        return new Uint8Array(await res.data.arrayBuffer());
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const db = await openBlobDb();
+    return await new Promise<Uint8Array | null>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(clean);
+      req.onsuccess = () => {
+        const val = req.result;
+        if (val instanceof Uint8Array) resolve(val);
+        else if (val instanceof ArrayBuffer) resolve(new Uint8Array(val));
+        else resolve(null);
+      };
+      req.onerror = () => reject(req.error || new Error('IndexedDB read failed'));
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteBinaryFile(relPath: string): Promise<void> {
+  const clean = relPath.replace(/^\/+/, '');
+  if (isNative()) {
+    try {
+      await Filesystem.deleteFile({
+        path: `xlp-reader/${clean}`,
+        directory: Directory.Data,
+      });
+    } catch {
+      // ignore missing file
+    }
+    return;
+  }
+  try {
+    const db = await openBlobDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete(clean);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore
+  }
+}
+
+// ---------- CORS-Free Native HTTP Adapter ----------
+
+export interface HttpResponseLike {
+  ok: boolean;
+  status: number;
+  headers: Headers;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  text(): Promise<string>;
+  json<T = unknown>(): Promise<T>;
+}
+
+export type FetcherFn = (url: string, init?: RequestInit) => Promise<HttpResponseLike>;
+
+/**
+ * On iOS/Android native shells, routes remote requests through CapacitorHttp (URLSession / OkHttp)
+ * to bypass WKWebView CORS restrictions while preserving custom methods (PROPFIND/MKCOL/PUT) and binary payloads.
+ */
+export async function nativeFetch(url: string, init: RequestInit = {}): Promise<HttpResponseLike> {
+  init.signal?.throwIfAborted();
+
+  if (!isNative()) {
+    const res = await fetch(url, init);
+    return {
+      ok: res.ok,
+      status: res.status,
+      headers: res.headers,
+      arrayBuffer: () => res.arrayBuffer(),
+      text: () => res.text(),
+      json: <T = unknown>() => res.json() as Promise<T>,
+    };
+  }
+
+  const headers: Record<string, string> = {};
+  if (init.headers) {
+    const h = new Headers(init.headers);
+    h.forEach((v, k) => {
+      headers[k] = v;
+    });
+  }
+
+  let data: unknown = undefined;
+  let dataType: 'file' | 'formData' | undefined = undefined;
+
+  if (init.body instanceof Uint8Array) {
+    data = bytesToBase64(init.body);
+    dataType = 'file';
+  } else if (init.body instanceof ArrayBuffer) {
+    data = bytesToBase64(new Uint8Array(init.body));
+    dataType = 'file';
+  } else if (init.body instanceof URLSearchParams) {
+    data = init.body.toString();
+  } else if (typeof init.body === 'string') {
+    data = init.body;
+  } else if (init.body instanceof FormData) {
+    // Native multipart upload via standard fetch when FormData is used, or convert simple fields
+    const entries: Record<string, unknown> = {};
+    let hasBlob = false;
+    init.body.forEach((v, k) => {
+      if (v instanceof Blob) hasBlob = true;
+      entries[k] = v;
+    });
+    if (hasBlob) {
+      // Fallback to fetch for FormData with binary blobs if server allows CORS, else encode
+      const res = await fetch(url, init);
+      return {
+        ok: res.ok,
+        status: res.status,
+        headers: res.headers,
+        arrayBuffer: () => res.arrayBuffer(),
+        text: () => res.text(),
+        json: <T = unknown>() => res.json() as Promise<T>,
+      };
+    }
+    data = entries;
+    dataType = 'formData';
+  }
+
+  const response = await CapacitorHttp.request({
+    url,
+    method: (init.method || 'GET').toUpperCase(),
+    headers,
+    data,
+    dataType,
+    responseType: 'arraybuffer',
+    disableRedirects: init.redirect === 'error',
+  });
+
+  init.signal?.throwIfAborted();
+
+  const respHeaders = new Headers();
+  if (response.headers && typeof response.headers === 'object') {
+    for (const [k, v] of Object.entries(response.headers)) {
+      if (v !== undefined && v !== null) {
+        respHeaders.set(k, String(v));
+      }
+    }
+  }
+
+  const rawBytes =
+    typeof response.data === 'string'
+      ? base64ToBytes(response.data)
+      : response.data instanceof Uint8Array
+        ? response.data
+        : new TextEncoder().encode(
+            typeof response.data === 'object' && response.data !== null
+              ? JSON.stringify(response.data)
+              : String(response.data ?? '')
+          );
+
+  const ok = response.status >= 200 && response.status < 300;
+  return {
+    ok,
+    status: response.status,
+    headers: respHeaders,
+    async arrayBuffer() {
+      const buf = new ArrayBuffer(rawBytes.byteLength);
+      new Uint8Array(buf).set(rawBytes);
+      return buf;
+    },
+    async text() {
+      return new TextDecoder('utf-8').decode(rawBytes);
+    },
+    async json<T = unknown>() {
+      return JSON.parse(new TextDecoder('utf-8').decode(rawBytes)) as T;
+    },
+  };
+}

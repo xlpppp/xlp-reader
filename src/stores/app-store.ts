@@ -1,0 +1,665 @@
+import { create } from 'zustand';
+import { createId, detectBookFormat, sha256Hex } from '../core/crypto';
+import {
+  deleteBinaryFile,
+  readBinaryFile,
+  readKv,
+  readSecret,
+  removeSecret,
+  writeBinaryFile,
+  writeKv,
+  writeSecret,
+} from '../core/platform/bridge';
+import { parseBook } from '../core/engines/book-parser';
+import { DEFAULT_PRESETS, DEFAULT_TYPOGRAPHY } from '../i18n/themes';
+import type {
+  AnnotationRecord,
+  AppThemeMode,
+  AudioTrackItem,
+  BackupConfig,
+  BookmarkRecord,
+  BookRecord,
+  BookSourceRef,
+  Locale,
+  ProviderProfile,
+  ReadingProgress,
+  SourceProfile,
+  SyncConfig,
+  TypographyPreset,
+  TypographySettings,
+} from '../core/types';
+
+const STATE_KEY = 'xlp-reader-mobile-state-v1';
+
+interface PersistedData {
+  deviceId: string;
+  locale: Locale;
+  appTheme: AppThemeMode;
+  books: BookRecord[];
+  bookmarks: BookmarkRecord[];
+  annotations: AnnotationRecord[];
+  typography: TypographySettings;
+  presets: TypographyPreset[];
+  sources: SourceProfile[];
+  providers: ProviderProfile[];
+  activeAiProviderId: string;
+  activeTtsProviderId: string;
+  syncConfig: SyncConfig;
+  syncClock: Record<string, number>;
+  syncBaseline: Record<string, unknown>;
+  backupConfig: BackupConfig;
+}
+
+const DEFAULT_BACKUP_CONFIG: BackupConfig = {
+  type: 'seafile',
+  baseUrl: '',
+  repoId: '',
+  rootPath: '/',
+  username: '',
+  backupDir: '/xlp-reader-backup',
+  includeBooks: true,
+  autoEnabled: false,
+  autoIntervalMinutes: 30,
+  lastBackupAt: '',
+};
+
+const DEFAULT_SYNC_CONFIG: SyncConfig = {
+  sourceId: '',
+  syncDir: '/xlp-reader-sync',
+  syncProgress: true,
+  syncBookmarks: true,
+  syncAnnotations: true,
+  syncClassifications: true,
+  syncPresets: true,
+  syncBookFiles: false,
+  lastSyncedAt: '',
+};
+
+export interface AppStoreState extends PersistedData {
+  hydrated: boolean;
+  activeTab: 'library' | 'sources' | 'audio' | 'settings';
+  openBookId: string | null;
+  toastMessage: string | null;
+
+  // Audio player state
+  audioQueue: AudioTrackItem[];
+  audioIndex: number;
+  audioPlaying: boolean;
+  audioSpeed: number;
+  sleepTimerMinutes: number | null;
+
+  hydrate(): Promise<void>;
+  persist(): Promise<void>;
+  setActiveTab(tab: 'library' | 'sources' | 'audio' | 'settings'): void;
+  setOpenBookId(id: string | null): void;
+  showToast(msg: string): void;
+  setLocale(locale: Locale): void;
+  setAppTheme(mode: AppThemeMode): void;
+
+  // Books
+  importBookBytes(
+    fileName: string,
+    bytes: Uint8Array,
+    sourceRef?: BookSourceRef
+  ): Promise<BookRecord>;
+  getBookBytes(bookId: string): Promise<Uint8Array | null>;
+  deleteBook(bookId: string): Promise<void>;
+  toggleFavorite(bookId: string): void;
+  updateBookMeta(bookId: string, patch: Partial<Pick<BookRecord, 'title' | 'author' | 'category' | 'tags' | 'bookTypography'>>): void;
+  updateProgress(bookId: string, progress: Partial<ReadingProgress>): void;
+
+  // Bookmarks & Annotations
+  addBookmark(bm: Omit<BookmarkRecord, 'id' | 'createdAt'>): void;
+  removeBookmark(id: string): void;
+  addAnnotation(an: Omit<AnnotationRecord, 'id' | 'createdAt' | 'updatedAt'>): void;
+  removeAnnotation(id: string): void;
+
+  // Typography
+  updateTypography(patch: Partial<TypographySettings>): void;
+  applyPreset(presetId: string): void;
+  savePreset(presetId: string, name: string): void;
+
+  // Sources & Providers
+  saveSource(profile: SourceProfile, secret?: string): Promise<void>;
+  deleteSource(id: string): Promise<void>;
+  toggleFavoriteDir(sourceId: string, dirPath: string): void;
+  saveProvider(profile: ProviderProfile, secret?: string): Promise<void>;
+  deleteProvider(id: string): Promise<void>;
+  setActiveAiProvider(id: string): void;
+  setActiveTtsProvider(id: string): void;
+  getSourceSecret(id: string): Promise<string>;
+  getProviderSecret(id: string): Promise<string>;
+
+  // Sync & Backup
+  updateSyncConfig(patch: Partial<SyncConfig>): void;
+  applySyncedEntries(entries: Record<string, unknown>, nextClock: Record<string, number>): void;
+  updateBackupConfig(patch: Partial<BackupConfig>, secret?: string): Promise<void>;
+  getBackupSecret(): Promise<string>;
+  applyRestoredSnapshot(snapshot: {
+    books?: BookRecord[];
+    bookmarks?: BookmarkRecord[];
+    annotations?: AnnotationRecord[];
+    presets?: TypographyPreset[];
+    sources?: SourceProfile[];
+    providers?: ProviderProfile[];
+    secrets?: Record<string, string>;
+  }): Promise<void>;
+
+  // Audio queue
+  setAudioQueue(items: AudioTrackItem[], startIndex?: number): void;
+  setAudioIndex(index: number): void;
+  setAudioPlaying(playing: boolean): void;
+  setAudioSpeed(speed: number): void;
+  setSleepTimer(minutes: number | null): void;
+}
+
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  hydrated: false,
+  deviceId: createId('ios'),
+  locale: 'zh-CN',
+  appTheme: 'system',
+  books: [],
+  bookmarks: [],
+  annotations: [],
+  typography: { ...DEFAULT_TYPOGRAPHY },
+  presets: [...DEFAULT_PRESETS],
+  sources: [],
+  providers: [],
+  activeAiProviderId: '',
+  activeTtsProviderId: '',
+  syncConfig: { ...DEFAULT_SYNC_CONFIG },
+  syncClock: {},
+  syncBaseline: {},
+  backupConfig: { ...DEFAULT_BACKUP_CONFIG },
+
+  activeTab: 'library',
+  openBookId: null,
+  toastMessage: null,
+
+  audioQueue: [],
+  audioIndex: 0,
+  audioPlaying: false,
+  audioSpeed: 1.0,
+  sleepTimerMinutes: null,
+
+  async hydrate() {
+    const raw = await readKv(STATE_KEY);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as Partial<PersistedData>;
+        set({
+          deviceId: parsed.deviceId || createId('dev'),
+          locale: parsed.locale === 'en' ? 'en' : 'zh-CN',
+          appTheme: parsed.appTheme || 'system',
+          books: Array.isArray(parsed.books) ? parsed.books : [],
+          bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
+          annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
+          typography: { ...DEFAULT_TYPOGRAPHY, ...(parsed.typography || {}) },
+          presets: Array.isArray(parsed.presets) && parsed.presets.length ? parsed.presets : [...DEFAULT_PRESETS],
+          sources: Array.isArray(parsed.sources) ? parsed.sources : [],
+          providers: Array.isArray(parsed.providers) ? parsed.providers : [],
+          activeAiProviderId: parsed.activeAiProviderId || '',
+          activeTtsProviderId: parsed.activeTtsProviderId || '',
+          syncConfig: { ...DEFAULT_SYNC_CONFIG, ...(parsed.syncConfig || {}) },
+          syncClock: parsed.syncClock || {},
+          syncBaseline: parsed.syncBaseline || {},
+          backupConfig: { ...DEFAULT_BACKUP_CONFIG, ...(parsed.backupConfig || {}) },
+          hydrated: true,
+        });
+        return;
+      } catch {
+        // fallback to defaults
+      }
+    }
+    set({ hydrated: true });
+    await get().persist();
+  },
+
+  async persist() {
+    const s = get();
+    const payload: PersistedData = {
+      deviceId: s.deviceId,
+      locale: s.locale,
+      appTheme: s.appTheme,
+      books: s.books,
+      bookmarks: s.bookmarks,
+      annotations: s.annotations,
+      typography: s.typography,
+      presets: s.presets,
+      sources: s.sources,
+      providers: s.providers,
+      activeAiProviderId: s.activeAiProviderId,
+      activeTtsProviderId: s.activeTtsProviderId,
+      syncConfig: s.syncConfig,
+      syncClock: s.syncClock,
+      syncBaseline: s.syncBaseline,
+      backupConfig: s.backupConfig,
+    };
+    await writeKv(STATE_KEY, JSON.stringify(payload));
+  },
+
+  setActiveTab(tab) {
+    set({ activeTab: tab });
+  },
+
+  setOpenBookId(id) {
+    if (id) {
+      const now = new Date().toISOString();
+      set((s) => ({
+        openBookId: id,
+        books: s.books.map((b) => (b.id === id ? { ...b, lastOpenedAt: now } : b)),
+      }));
+      void get().persist();
+    } else {
+      set({ openBookId: null });
+    }
+  },
+
+  showToast(msg) {
+    if (toastTimer) clearTimeout(toastTimer);
+    set({ toastMessage: msg });
+    toastTimer = setTimeout(() => set({ toastMessage: null }), 3000);
+  },
+
+  setLocale(locale) {
+    set({ locale });
+    void get().persist();
+  },
+
+  setAppTheme(appTheme) {
+    set({ appTheme });
+    void get().persist();
+  },
+
+  async importBookBytes(fileName, bytes, sourceRef) {
+    const format = detectBookFormat(fileName);
+    if (!format) {
+      throw new Error(`暂不支持该文件格式：${fileName}`);
+    }
+    const id = await sha256Hex(bytes);
+    const existing = get().books.find((b) => b.id === id);
+
+    await writeBinaryFile(`books/${id}.bin`, bytes);
+
+    if (existing) {
+      const updated: BookRecord = {
+        ...existing,
+        lastOpenedAt: new Date().toISOString(),
+        sourceRef: sourceRef || existing.sourceRef,
+      };
+      set((s) => ({
+        books: s.books.map((b) => (b.id === id ? updated : b)),
+      }));
+      await get().persist();
+      return updated;
+    }
+
+    let title = fileName.replace(/\.(md|markdown|txt|epub|mobi|azw3|azw|pdf)$/i, '');
+    let author = '';
+    let coverDataUrl: string | undefined;
+
+    if (format === 'md' || format === 'txt' || format === 'epub' || format === 'mobi' || format === 'azw3') {
+      try {
+        const parsed = await parseBook(format, fileName, bytes);
+        if (parsed.title) title = parsed.title;
+        if (parsed.author) author = parsed.author;
+        if (parsed.coverDataUrl) coverDataUrl = parsed.coverDataUrl;
+      } catch {
+        // keep filename fallback
+      }
+    }
+
+    const now = new Date().toISOString();
+    const record: BookRecord = {
+      id,
+      fileName,
+      title,
+      author,
+      format,
+      size: bytes.byteLength,
+      addedAt: now,
+      lastOpenedAt: now,
+      favorite: false,
+      category: '',
+      tags: [],
+      coverDataUrl,
+      sourceRef: sourceRef || { sourceId: 'local', sourceType: 'local', path: fileName },
+      progress: {
+        chapterIndex: 0,
+        chapterFraction: 0,
+        percent: 0,
+        updatedAt: now,
+      },
+    };
+
+    set((s) => ({ books: [record, ...s.books] }));
+    await get().persist();
+    return record;
+  },
+
+  async getBookBytes(bookId) {
+    return readBinaryFile(`books/${bookId}.bin`);
+  },
+
+  async deleteBook(bookId) {
+    await deleteBinaryFile(`books/${bookId}.bin`);
+    set((s) => ({
+      books: s.books.filter((b) => b.id !== bookId),
+      bookmarks: s.bookmarks.filter((bm) => bm.bookId !== bookId),
+      annotations: s.annotations.filter((an) => an.bookId !== bookId),
+      openBookId: s.openBookId === bookId ? null : s.openBookId,
+    }));
+    await get().persist();
+  },
+
+  toggleFavorite(bookId) {
+    set((s) => ({
+      books: s.books.map((b) => (b.id === bookId ? { ...b, favorite: !b.favorite } : b)),
+    }));
+    void get().persist();
+  },
+
+  updateBookMeta(bookId, patch) {
+    set((s) => ({
+      books: s.books.map((b) => (b.id === bookId ? { ...b, ...patch } : b)),
+    }));
+    void get().persist();
+  },
+
+  updateProgress(bookId, patch) {
+    const now = new Date().toISOString();
+    set((s) => ({
+      books: s.books.map((b) =>
+        b.id === bookId
+          ? {
+              ...b,
+              lastOpenedAt: now,
+              progress: { ...b.progress, ...patch, updatedAt: now },
+            }
+          : b
+      ),
+    }));
+    void get().persist();
+  },
+
+  addBookmark(bm) {
+    const record: BookmarkRecord = {
+      ...bm,
+      id: createId('bm'),
+      createdAt: new Date().toISOString(),
+    };
+    set((s) => ({ bookmarks: [record, ...s.bookmarks] }));
+    void get().persist();
+  },
+
+  removeBookmark(id) {
+    set((s) => ({ bookmarks: s.bookmarks.filter((b) => b.id !== id) }));
+    void get().persist();
+  },
+
+  addAnnotation(an) {
+    const now = new Date().toISOString();
+    const record: AnnotationRecord = {
+      ...an,
+      id: createId('an'),
+      createdAt: now,
+      updatedAt: now,
+    };
+    set((s) => ({ annotations: [record, ...s.annotations] }));
+    void get().persist();
+  },
+
+  removeAnnotation(id) {
+    set((s) => ({ annotations: s.annotations.filter((a) => a.id !== id) }));
+    void get().persist();
+  },
+
+  updateTypography(patch) {
+    set((s) => ({ typography: { ...s.typography, ...patch } }));
+    void get().persist();
+  },
+
+  applyPreset(presetId) {
+    const found = get().presets.find((p) => p.id === presetId);
+    if (!found) return;
+    set({ typography: { ...found.settings } });
+    void get().persist();
+  },
+
+  savePreset(presetId, name) {
+    const cur = get().typography;
+    set((s) => ({
+      presets: s.presets.map((p) =>
+        p.id === presetId ? { ...p, name: name.trim() || p.name, settings: { ...cur } } : p
+      ),
+    }));
+    void get().persist();
+  },
+
+  async saveSource(profile, secret) {
+    set((s) => {
+      const exists = s.sources.some((x) => x.id === profile.id);
+      return {
+        sources: exists
+          ? s.sources.map((x) => (x.id === profile.id ? profile : x))
+          : [...s.sources, profile],
+      };
+    });
+    if (secret !== undefined) {
+      await writeSecret('source', profile.id, secret);
+    }
+    await get().persist();
+  },
+
+  async deleteSource(id) {
+    await removeSecret('source', id);
+    set((s) => ({ sources: s.sources.filter((x) => x.id !== id) }));
+    await get().persist();
+  },
+
+  toggleFavoriteDir(sourceId, dirPath) {
+    set((s) => ({
+      sources: s.sources.map((src) => {
+        if (src.id !== sourceId) return src;
+        const favs = new Set(src.favoriteDirs || []);
+        if (favs.has(dirPath)) favs.delete(dirPath);
+        else favs.add(dirPath);
+        return { ...src, favoriteDirs: Array.from(favs) };
+      }),
+    }));
+    void get().persist();
+  },
+
+  async saveProvider(profile, secret) {
+    set((s) => {
+      const exists = s.providers.some((x) => x.id === profile.id);
+      const next = exists
+        ? s.providers.map((x) => (x.id === profile.id ? profile : x))
+        : [...s.providers, profile];
+      return {
+        providers: next,
+        activeAiProviderId:
+          profile.purpose === 'ai' && !s.activeAiProviderId ? profile.id : s.activeAiProviderId,
+        activeTtsProviderId:
+          profile.purpose === 'tts' && !s.activeTtsProviderId ? profile.id : s.activeTtsProviderId,
+      };
+    });
+    if (secret !== undefined) {
+      await writeSecret('provider', profile.id, secret);
+    }
+    await get().persist();
+  },
+
+  async deleteProvider(id) {
+    await removeSecret('provider', id);
+    set((s) => ({
+      providers: s.providers.filter((x) => x.id !== id),
+      activeAiProviderId: s.activeAiProviderId === id ? '' : s.activeAiProviderId,
+      activeTtsProviderId: s.activeTtsProviderId === id ? '' : s.activeTtsProviderId,
+    }));
+    await get().persist();
+  },
+
+  setActiveAiProvider(id) {
+    set({ activeAiProviderId: id });
+    void get().persist();
+  },
+
+  setActiveTtsProvider(id) {
+    set({ activeTtsProviderId: id });
+    void get().persist();
+  },
+
+  getSourceSecret(id) {
+    return readSecret('source', id);
+  },
+
+  getProviderSecret(id) {
+    return readSecret('provider', id);
+  },
+
+  updateSyncConfig(patch) {
+    set((s) => ({ syncConfig: { ...s.syncConfig, ...patch } }));
+    void get().persist();
+  },
+
+  applySyncedEntries(entries, nextClock) {
+    const now = new Date().toISOString();
+    set((s) => {
+      const nextBooks = s.books.map((book) => {
+        let updated = { ...book };
+        const prog = entries[`progress:${book.id}`] as
+          | { chapter?: number; fraction?: number; page?: number | null; percent?: number; updatedAt?: string }
+          | undefined;
+        if (prog && typeof prog.chapter === 'number') {
+          updated = {
+            ...updated,
+            progress: {
+              ...updated.progress,
+              chapterIndex: prog.chapter,
+              chapterFraction: prog.fraction ?? 0,
+              page: prog.page ?? updated.progress.page,
+              percent: prog.percent ?? updated.progress.percent,
+              updatedAt: prog.updatedAt || now,
+            },
+          };
+        }
+        const cls = entries[`classification:${book.id}`] as
+          | { favorite?: boolean; category?: string; tags?: string[] }
+          | undefined;
+        if (cls) {
+          updated = {
+            ...updated,
+            favorite: typeof cls.favorite === 'boolean' ? cls.favorite : updated.favorite,
+            category: typeof cls.category === 'string' ? cls.category : updated.category,
+            tags: Array.isArray(cls.tags) ? cls.tags : updated.tags,
+          };
+        }
+        return updated;
+      });
+
+      const nextBookmarks = [...s.bookmarks];
+      const nextAnnotations = [...s.annotations];
+
+      for (const [key, val] of Object.entries(entries)) {
+        if (key.startsWith('bookmarks:') && Array.isArray(val)) {
+          const bookId = key.slice('bookmarks:'.length);
+          const filtered = nextBookmarks.filter((b) => b.bookId !== bookId);
+          nextBookmarks.length = 0;
+          nextBookmarks.push(
+            ...filtered,
+            ...(val as BookmarkRecord[]).map((x) => ({ ...x, bookId }))
+          );
+        }
+        if (key.startsWith('annotations:') && Array.isArray(val)) {
+          const bookId = key.slice('annotations:'.length);
+          const filtered = nextAnnotations.filter((a) => a.bookId !== bookId);
+          nextAnnotations.length = 0;
+          nextAnnotations.push(
+            ...filtered,
+            ...(val as AnnotationRecord[]).map((x) => ({ ...x, bookId }))
+          );
+        }
+      }
+
+      return {
+        books: nextBooks,
+        bookmarks: nextBookmarks,
+        annotations: nextAnnotations,
+        syncClock: nextClock,
+        syncBaseline: { ...entries },
+        syncConfig: { ...s.syncConfig, lastSyncedAt: now },
+      };
+    });
+    void get().persist();
+  },
+
+  async updateBackupConfig(patch, secret) {
+    set((s) => ({ backupConfig: { ...s.backupConfig, ...patch } }));
+    if (secret !== undefined) {
+      await writeSecret('source', '__backup__', secret);
+    }
+    await get().persist();
+  },
+
+  getBackupSecret() {
+    return readSecret('source', '__backup__');
+  },
+
+  async applyRestoredSnapshot(snapshot) {
+    set((s) => {
+      const bookMap = new Map(s.books.map((b) => [b.id, b]));
+      for (const b of snapshot.books || []) {
+        bookMap.set(b.id, b);
+      }
+      const sourceMap = new Map(s.sources.map((x) => [x.id, x]));
+      for (const src of snapshot.sources || []) {
+        sourceMap.set(src.id, src);
+      }
+      const providerMap = new Map(s.providers.map((x) => [x.id, x]));
+      for (const p of snapshot.providers || []) {
+        providerMap.set(p.id, p);
+      }
+      return {
+        books: Array.from(bookMap.values()),
+        bookmarks: snapshot.bookmarks || s.bookmarks,
+        annotations: snapshot.annotations || s.annotations,
+        presets: snapshot.presets?.length ? snapshot.presets : s.presets,
+        sources: Array.from(sourceMap.values()),
+        providers: Array.from(providerMap.values()),
+      };
+    });
+
+    if (snapshot.secrets && typeof snapshot.secrets === 'object') {
+      for (const [k, v] of Object.entries(snapshot.secrets)) {
+        const parts = k.split(':');
+        if (parts.length >= 2 && v) {
+          await writeSecret(parts[0], parts.slice(1).join(':'), v);
+        }
+      }
+    }
+    await get().persist();
+  },
+
+  setAudioQueue(audioQueue, startIndex = 0) {
+    set({ audioQueue, audioIndex: startIndex });
+  },
+
+  setAudioIndex(audioIndex) {
+    set({ audioIndex });
+  },
+
+  setAudioPlaying(audioPlaying) {
+    set({ audioPlaying });
+  },
+
+  setAudioSpeed(audioSpeed) {
+    set({ audioSpeed });
+  },
+
+  setSleepTimer(sleepTimerMinutes) {
+    set({ sleepTimerMinutes });
+  },
+}));

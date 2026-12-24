@@ -1,0 +1,396 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  FilePlus2,
+  Grid2X2,
+  Heart,
+  List,
+  Search,
+  Trash2,
+  Cloud,
+  Sparkles,
+} from 'lucide-react';
+import { useAppStore } from '../stores/app-store';
+import { formatBytes } from '../core/crypto';
+import { hapticImpact } from '../core/platform/bridge';
+import { t } from '../i18n/themes';
+import type { BookFormat, BookRecord } from '../core/types';
+
+const FORMAT_BADGE: Record<BookFormat, { label: string; gradient: string }> = {
+  epub: { label: 'EPUB', gradient: 'from-amber-600 to-orange-700' },
+  pdf: { label: 'PDF', gradient: 'from-rose-600 to-red-700' },
+  md: { label: 'MD', gradient: 'from-sky-600 to-indigo-700' },
+  txt: { label: 'TXT', gradient: 'from-emerald-600 to-teal-700' },
+  mobi: { label: 'MOBI', gradient: 'from-violet-600 to-purple-700' },
+  azw3: { label: 'AZW3', gradient: 'from-fuchsia-600 to-purple-800' },
+};
+
+export const LibraryPage: React.FC = () => {
+  const {
+    books,
+    locale,
+    importBookBytes,
+    setOpenBookId,
+    toggleFavorite,
+    deleteBook,
+    showToast,
+    setActiveTab,
+  } = useAppStore();
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<'all' | 'fav' | BookFormat>('all');
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [importing, setImporting] = useState(false);
+
+  const recentBook = useMemo(() => {
+    if (!books.length) return null;
+    return [...books].sort((a, b) =>
+      String(b.lastOpenedAt || b.addedAt).localeCompare(String(a.lastOpenedAt || a.addedAt))
+    )[0];
+  }, [books]);
+
+  const filteredBooks = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return books
+      .filter((b) => {
+        if (filter === 'fav' && !b.favorite) return false;
+        if (filter !== 'all' && filter !== 'fav' && b.format !== filter) return false;
+        if (!q) return true;
+        return (
+          b.title.toLowerCase().includes(q) ||
+          b.author.toLowerCase().includes(q) ||
+          b.fileName.toLowerCase().includes(q) ||
+          b.category.toLowerCase().includes(q) ||
+          b.tags.some((tag) => tag.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) =>
+        String(b.lastOpenedAt || b.addedAt).localeCompare(String(a.lastOpenedAt || a.addedAt))
+      );
+  }, [books, query, filter]);
+
+  const handleFilesSelected = async (files: FileList | null) => {
+    if (!files || !files.length) return;
+    setImporting(true);
+    let imported = 0;
+    let firstBook: BookRecord | null = null;
+    try {
+      for (const file of Array.from(files)) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const rec = await importBookBytes(file.name, bytes);
+        if (!firstBook) firstBook = rec;
+        imported++;
+      }
+      await hapticImpact('medium');
+      showToast(`已成功导入 ${imported} 本书籍`);
+      if (imported === 1 && firstBook) {
+        setOpenBookId(firstBook.id);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '导入失败');
+    } finally {
+      setImporting(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-[#f6f5f0] dark:bg-[#111214] text-[#1c1b18] dark:text-[#eceae4]">
+      {/* Header */}
+      <header className="pt-safe px-5 pb-3 flex items-center justify-between sticky top-0 z-10 bg-[#f6f5f0]/85 dark:bg-[#111214]/85 backdrop-blur-xl">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">{t(locale, 'tabLibrary')}</h1>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            Xlp Reader · {books.length} 本藏书
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setViewMode((v) => (v === 'grid' ? 'list' : 'grid'))}
+            className="p-2.5 rounded-full bg-white dark:bg-neutral-800 shadow-xs border border-black/5 dark:border-white/10"
+            aria-label="切换视图"
+          >
+            {viewMode === 'grid' ? <List className="w-4 h-4" /> : <Grid2X2 className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={importing}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-amber-600 hover:bg-amber-700 active:scale-95 transition text-white text-xs font-semibold shadow-sm"
+          >
+            <FilePlus2 className="w-4 h-4" />
+            <span>{importing ? '导入中...' : t(locale, 'importBook')}</span>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".md,.markdown,.txt,.epub,.mobi,.azw,.azw3,.pdf"
+            className="hidden"
+            onChange={(e) => void handleFilesSelected(e.target.files)}
+          />
+        </div>
+      </header>
+
+      <main className="flex-1 overflow-y-auto px-5 pb-28 space-y-5">
+        {/* Continue Reading Hero Card */}
+        {recentBook && !query && filter === 'all' && (
+          <section
+            onClick={() => {
+              void hapticImpact('light');
+              setOpenBookId(recentBook.id);
+            }}
+            className="relative overflow-hidden rounded-3xl p-4 bg-gradient-to-br from-neutral-900 via-neutral-800 to-stone-900 text-white shadow-lg cursor-pointer active:scale-[0.99] transition"
+          >
+            <div className="flex items-center gap-4">
+              <div className="w-16 h-22 rounded-xl overflow-hidden shrink-0 shadow-md bg-white/10 flex items-center justify-center">
+                {recentBook.coverDataUrl ? (
+                  <img
+                    src={recentBook.coverDataUrl}
+                    alt={recentBook.title}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div
+                    className={`w-full h-full bg-gradient-to-br ${FORMAT_BADGE[recentBook.format].gradient} flex flex-col items-center justify-center p-1.5 text-center`}
+                  >
+                    <span className="text-[10px] font-bold tracking-wider opacity-90">
+                      {FORMAT_BADGE[recentBook.format].label}
+                    </span>
+                  </div>
+                )}
+              </div>
+              <div className="flex-1 min-w-0 space-y-1.5">
+                <div className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                  <Sparkles className="w-3 h-3" />
+                  <span>{t(locale, 'continueReading')}</span>
+                </div>
+                <h2 className="text-base font-bold truncate">{recentBook.title}</h2>
+                <p className="text-xs text-white/65 truncate">
+                  {recentBook.author || recentBook.fileName}
+                </p>
+                <div className="pt-1 flex items-center gap-2.5">
+                  <div className="flex-1 h-1.5 rounded-full bg-white/15 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-amber-400 transition-all"
+                      style={{ width: `${Math.max(2, Math.round((recentBook.progress?.percent || 0) * 100))}%` }}
+                    />
+                  </div>
+                  <span className="text-[11px] tabular-nums text-white/80">
+                    {Math.round((recentBook.progress?.percent || 0) * 100)}%
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* Search & Filter Pills */}
+        <section className="space-y-3">
+          <div className="relative">
+            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-neutral-400" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t(locale, 'searchBooks')}
+              className="w-full pl-10 pr-4 py-2.5 rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 text-sm outline-none focus:ring-2 focus:ring-amber-500/40"
+            />
+          </div>
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+            {(
+              [
+                { id: 'all', label: t(locale, 'allFormats') },
+                { id: 'fav', label: t(locale, 'favorites') },
+                { id: 'epub', label: 'EPUB' },
+                { id: 'pdf', label: 'PDF' },
+                { id: 'md', label: 'Markdown' },
+                { id: 'txt', label: 'TXT' },
+                { id: 'mobi', label: 'MOBI' },
+                { id: 'azw3', label: 'AZW3' },
+              ] as const
+            ).map((chip) => {
+              const active = filter === chip.id;
+              return (
+                <button
+                  key={chip.id}
+                  type="button"
+                  onClick={() => setFilter(chip.id)}
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-medium shrink-0 transition ${
+                    active
+                      ? 'bg-neutral-900 text-white dark:bg-amber-500 dark:text-neutral-950 shadow-xs'
+                      : 'bg-white dark:bg-neutral-900 text-neutral-600 dark:text-neutral-300 border border-black/5 dark:border-white/10'
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Empty State */}
+        {filteredBooks.length === 0 ? (
+          <div className="py-16 px-6 text-center space-y-4">
+            <div className="w-16 h-16 mx-auto rounded-3xl bg-amber-500/10 text-amber-600 flex items-center justify-center">
+              <BookOpen className="w-8 h-8" />
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="text-base font-semibold">{t(locale, 'emptyLibrary')}</h3>
+              <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed max-w-xs mx-auto">
+                {t(locale, 'emptyLibraryHint')}
+              </p>
+            </div>
+            <div className="flex items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="px-4 py-2 rounded-full bg-amber-600 text-white text-xs font-semibold shadow-sm"
+              >
+                导入本地电子书
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('sources')}
+                className="px-4 py-2 rounded-full bg-white dark:bg-neutral-800 border border-black/10 dark:border-white/10 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                连接远程文件源
+              </button>
+            </div>
+          </div>
+        ) : viewMode === 'grid' ? (
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-3.5">
+            {filteredBooks.map((book) => {
+              const badge = FORMAT_BADGE[book.format];
+              const pct = Math.round((book.progress?.percent || 0) * 100);
+              return (
+                <article
+                  key={book.id}
+                  onClick={() => {
+                    void hapticImpact('light');
+                    setOpenBookId(book.id);
+                  }}
+                  className="group flex flex-col cursor-pointer active:scale-95 transition"
+                >
+                  <div className="relative aspect-[3/4.2] rounded-2xl overflow-hidden shadow-md bg-white dark:bg-neutral-800 border border-black/5 dark:border-white/10">
+                    {book.coverDataUrl ? (
+                      <img
+                        src={book.coverDataUrl}
+                        alt={book.title}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div
+                        className={`w-full h-full bg-gradient-to-br ${badge.gradient} p-3 flex flex-col justify-between text-white`}
+                      >
+                        <span className="self-start px-1.5 py-0.5 rounded-md bg-black/25 text-[9px] font-bold tracking-wider">
+                          {badge.label}
+                        </span>
+                        <div className="text-xs font-bold leading-snug line-clamp-3">
+                          {book.title}
+                        </div>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleFavorite(book.id);
+                      }}
+                      className="absolute top-1.5 right-1.5 p-1.5 rounded-full bg-black/30 backdrop-blur-sm text-white"
+                      aria-label="收藏"
+                    >
+                      <Heart
+                        className={`w-3.5 h-3.5 ${book.favorite ? 'fill-rose-500 text-rose-500' : ''}`}
+                      />
+                    </button>
+                    <div className="absolute inset-x-0 bottom-0 h-1 bg-black/25">
+                      <div className="h-full bg-amber-400" style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                  <h3 className="mt-2 text-xs font-semibold line-clamp-2 leading-tight">
+                    {book.title}
+                  </h3>
+                  <div className="mt-0.5 flex items-center justify-between text-[10px] text-neutral-500">
+                    <span>{pct}%</span>
+                    <span>{formatBytes(book.size)}</span>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {filteredBooks.map((book) => {
+              const badge = FORMAT_BADGE[book.format];
+              const pct = Math.round((book.progress?.percent || 0) * 100);
+              return (
+                <article
+                  key={book.id}
+                  onClick={() => {
+                    void hapticImpact('light');
+                    setOpenBookId(book.id);
+                  }}
+                  className="flex items-center gap-3.5 p-3 rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 shadow-xs cursor-pointer active:scale-[0.99] transition"
+                >
+                  <div className="w-12 h-16 rounded-xl overflow-hidden shrink-0 shadow-xs">
+                    {book.coverDataUrl ? (
+                      <img src={book.coverDataUrl} alt={book.title} className="w-full h-full object-cover" />
+                    ) : (
+                      <div
+                        className={`w-full h-full bg-gradient-to-br ${badge.gradient} flex items-center justify-center text-[10px] font-bold text-white`}
+                      >
+                        {badge.label}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-0 space-y-1">
+                    <h3 className="text-sm font-semibold truncate">{book.title}</h3>
+                    <p className="text-xs text-neutral-500 truncate">
+                      {book.author || book.fileName} · {formatBytes(book.size)}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1 h-1 rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden">
+                        <div className="h-full bg-amber-500" style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="text-[11px] tabular-nums text-neutral-500">{pct}%</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleFavorite(book.id);
+                      }}
+                      className="p-2 rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+                    >
+                      <Heart
+                        className={`w-4 h-4 ${book.favorite ? 'fill-rose-500 text-rose-500' : 'text-neutral-400'}`}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (window.confirm(`确认从本地书架移除《${book.title}》？`)) {
+                          void deleteBook(book.id);
+                        }
+                      }}
+                      className="p-2 rounded-full hover:bg-red-500/10 text-neutral-400 hover:text-red-500"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};

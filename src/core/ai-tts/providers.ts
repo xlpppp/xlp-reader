@@ -1,0 +1,406 @@
+import { base64ToBytes, hexToBytes, httpsUrl } from '../crypto';
+import { nativeFetch, type FetcherFn } from '../platform/bridge';
+import type { ProviderProfile } from '../types';
+
+export interface AiAnalysisRequest {
+  profile: ProviderProfile;
+  apiKey: string;
+  systemPrompt?: string;
+  userPrompt: string;
+  signal?: AbortSignal;
+  fetcher?: FetcherFn;
+}
+
+export interface AiAnalysisResult {
+  text: string;
+  reasoning?: string;
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+}
+
+export const RECOMMENDED_MODELS: Record<string, string[]> = {
+  dashscope: ['qwen-max', 'qwen-plus', 'qwen-long', 'qwen3-235b-a22b'],
+  deepseek: ['deepseek-chat', 'deepseek-reasoner'],
+  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+  openai: ['gpt-4.1-mini', 'gpt-4.1', 'o4-mini'],
+  'dashscope-minimax': [
+    'MiniMax/speech-2.8-turbo',
+    'MiniMax/speech-2.8-hd',
+    'MiniMax/speech-02-turbo',
+    'MiniMax/speech-02-hd',
+  ],
+  'dashscope-cosyvoice': ['cosyvoice-v3-plus', 'cosyvoice-v2', 'cosyvoice-v1'],
+  'dashscope-qwen-tts': ['qwen3-tts-flash', 'qwen-tts'],
+  'gemini-tts': ['gemini-2.5-flash-preview-tts'],
+  'openai-tts': ['tts-1', 'tts-1-hd', 'gpt-4o-mini-tts'],
+  system: ['system-default'],
+};
+
+export const CHINESE_VOICES: Record<string, Array<{ id: string; label: string }>> = {
+  'dashscope-minimax': [
+    { id: 'female-shaonv', label: '少女女声 (female-shaonv)' },
+    { id: 'female-yujie', label: '御姐女声 (female-yujie)' },
+    { id: 'female-chengshu', label: '成熟女声 (female-chengshu)' },
+    { id: 'male-qn-qingse', label: '青涩男声 (male-qn-qingse)' },
+    { id: 'male-qn-jingying', label: '精英男声 (male-qn-jingying)' },
+    { id: 'audiobook_female_1', label: '有声书女声 1' },
+    { id: 'audiobook_male_1', label: '有声书男声 1' },
+  ],
+  'dashscope-cosyvoice': [
+    { id: 'longxiaochun_v2', label: '龙小淳 (温婉女声)' },
+    { id: 'longxiaoxia_v2', label: '龙小夏 (知性女声)' },
+    { id: 'longlaotie_v2', label: '龙老铁 (磁性男声)' },
+    { id: 'longshuo_v2', label: '龙硕 (播音男声)' },
+  ],
+  'dashscope-qwen-tts': [
+    { id: 'Cherry', label: 'Cherry (自然中文女声)' },
+    { id: 'Serena', label: 'Serena (温和中文女声)' },
+    { id: 'Ethan', label: 'Ethan (沉稳中文男声)' },
+    { id: 'Chelsie', label: 'Chelsie (活力中文女声)' },
+  ],
+  'gemini-tts': [
+    { id: 'Kore', label: 'Kore' },
+    { id: 'Aoede', label: 'Aoede' },
+    { id: 'Charon', label: 'Charon' },
+    { id: 'Puck', label: 'Puck' },
+  ],
+  'openai-tts': [
+    { id: 'alloy', label: 'Alloy' },
+    { id: 'nova', label: 'Nova' },
+    { id: 'shimmer', label: 'Shimmer' },
+    { id: 'echo', label: 'Echo' },
+  ],
+  system: [{ id: 'zh-CN', label: '系统默认中文语音' }],
+};
+
+export function defaultBaseUrlForProtocol(protocol: ProviderProfile['protocol']): string {
+  switch (protocol) {
+    case 'dashscope':
+      return 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+    case 'deepseek':
+      return 'https://api.deepseek.com/v1';
+    case 'gemini':
+    case 'gemini-tts':
+      return 'https://generativelanguage.googleapis.com/v1beta';
+    case 'dashscope-minimax':
+    case 'dashscope-cosyvoice':
+    case 'dashscope-qwen-tts':
+      return 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation';
+    case 'openai':
+    case 'openai-tts':
+      return 'https://api.openai.com/v1';
+    case 'system':
+      return '';
+  }
+}
+
+function upgradeAliyunOssHttps(rawUrl: string): string {
+  const u = new URL(rawUrl);
+  if (u.protocol === 'http:' && /\.oss-[a-z0-9-]+\.aliyuncs\.com$/i.test(u.hostname)) {
+    u.protocol = 'https:';
+  }
+  return httpsUrl(u.href, { allowLocalHttp: true }).href;
+}
+
+export async function runAiAnalysis(req: AiAnalysisRequest): Promise<AiAnalysisResult> {
+  const fetcher = req.fetcher || nativeFetch;
+  const { profile, apiKey, userPrompt, signal } = req;
+  const systemPrompt =
+    req.systemPrompt ||
+    '你是专业阅读助手，请用清晰、结构化的简体中文回答用户关于当前阅读内容的问题。';
+
+  if (!apiKey.trim()) throw new Error('请先配置该 AI 供应商的 API Key');
+
+  if (profile.protocol === 'gemini') {
+    const base = httpsUrl(profile.baseUrl || defaultBaseUrlForProtocol('gemini'), { allowLocalHttp: true })
+      .href.replace(/\/$/, '');
+    const url = `${base}/models/${encodeURIComponent(profile.model)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
+    const res = await fetcher(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      }),
+      signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 240)}`);
+    }
+    const data = await res.json<{
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
+    }>();
+    const text =
+      data.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    return {
+      text: text.trim(),
+      usage: {
+        inputTokens: data.usageMetadata?.promptTokenCount,
+        outputTokens: data.usageMetadata?.candidatesTokenCount,
+        totalTokens: data.usageMetadata?.totalTokenCount,
+      },
+    };
+  }
+
+  // OpenAI / DashScope compatible / DeepSeek native
+  const base = httpsUrl(profile.baseUrl || defaultBaseUrlForProtocol(profile.protocol), {
+    allowLocalHttp: true,
+  }).href.replace(/\/$/, '');
+  const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+  const res = await fetcher(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey.trim()}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: profile.model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    if (/The product is not activated/i.test(errText)) {
+      throw new Error('阿里云百炼提示该模型商品未开通，请前往百炼控制台开通后再试。');
+    }
+    throw new Error(`AI 请求失败 (HTTP ${res.status}): ${errText.slice(0, 240)}`);
+  }
+
+  const data = await res.json<{
+    choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+  }>();
+  const msg = data.choices?.[0]?.message;
+  return {
+    text: (msg?.content || '').trim(),
+    reasoning: msg?.reasoning_content?.trim() || undefined,
+    usage: {
+      inputTokens: data.usage?.prompt_tokens,
+      outputTokens: data.usage?.completion_tokens,
+      totalTokens: data.usage?.total_tokens,
+    },
+  };
+}
+
+export interface TtsSynthesisResult {
+  bytes: Uint8Array;
+  mimeType: string;
+}
+
+/**
+ * Synthesize speech audio bytes supporting DashScope MiniMax (direct hex/URL string output.audio & base_resp),
+ * DashScope Qwen-TTS / CosyVoice, OpenAI-compatible (including local Fish Speech/GPT-SoVITS) and Gemini TTS.
+ */
+export async function synthesizeSpeech(params: {
+  profile: ProviderProfile;
+  apiKey: string;
+  text: string;
+  signal?: AbortSignal;
+  fetcher?: FetcherFn;
+}): Promise<TtsSynthesisResult> {
+  const fetcher = params.fetcher || nativeFetch;
+  const { profile, apiKey, text, signal } = params;
+  const cleanText = text.trim();
+  if (!cleanText) throw new Error('朗读文本不能为空');
+
+  if (profile.protocol === 'dashscope-minimax') {
+    const endpoint = httpsUrl(
+      profile.baseUrl || defaultBaseUrlForProtocol('dashscope-minimax'),
+      { allowLocalHttp: true }
+    ).href;
+    const res = await fetcher(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: profile.model || 'MiniMax/speech-2.8-turbo',
+        input: { text: cleanText },
+        parameters: {
+          voice_setting: {
+            voice_id: profile.voice || 'female-shaonv',
+            speed: profile.speed || 1.0,
+          },
+          audio_setting: {
+            format: profile.format || 'mp3',
+          },
+        },
+      }),
+      signal,
+    });
+    const payload = await res.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
+    if (!res.ok) {
+      const msg = String(payload.message || payload.code || `HTTP ${res.status}`);
+      if (/The product is not activated/i.test(msg)) {
+        throw new Error('阿里云百炼 MiniMax 商品未开通，请前往百炼控制台免费开通后再试。');
+      }
+      throw new Error(`百炼 MiniMax 合成失败: ${msg}`);
+    }
+    const output = (payload.output || {}) as Record<string, unknown>;
+    const baseResp = output.base_resp as { status_code?: number; status_msg?: string } | undefined;
+    if (baseResp && typeof baseResp.status_code === 'number' && baseResp.status_code !== 0) {
+      throw new Error(`MiniMax 返回错误 (${baseResp.status_code}): ${baseResp.status_msg || 'Unknown'}`);
+    }
+
+    const audioCandidate =
+      output.audio ??
+      (output.data as Record<string, unknown> | undefined)?.audio ??
+      output.audio_url ??
+      output.demo_audio;
+
+    const mimeType = (profile.format || 'mp3') === 'wav' ? 'audio/wav' : 'audio/mpeg';
+
+    if (typeof audioCandidate === 'string' && audioCandidate.trim()) {
+      const s = audioCandidate.trim();
+      if (/^https?:\/\//i.test(s)) {
+        const audioRes = await fetcher(upgradeAliyunOssHttps(s), { signal });
+        if (!audioRes.ok) throw new Error(`下载音频失败 (HTTP ${audioRes.status})`);
+        return { bytes: new Uint8Array(await audioRes.arrayBuffer()), mimeType };
+      }
+      if (/^[0-9a-f]+$/i.test(s) && s.length % 2 === 0) {
+        return { bytes: hexToBytes(s), mimeType };
+      }
+      return { bytes: base64ToBytes(s), mimeType };
+    }
+
+    if (audioCandidate && typeof audioCandidate === 'object') {
+      const obj = audioCandidate as { url?: string; data?: string };
+      if (obj.url) {
+        const audioRes = await fetcher(upgradeAliyunOssHttps(obj.url), { signal });
+        if (!audioRes.ok) throw new Error(`下载音频失败 (HTTP ${audioRes.status})`);
+        return { bytes: new Uint8Array(await audioRes.arrayBuffer()), mimeType };
+      }
+      if (obj.data) {
+        const d = obj.data.trim();
+        return {
+          bytes: /^[0-9a-f]+$/i.test(d) && d.length % 2 === 0 ? hexToBytes(d) : base64ToBytes(d),
+          mimeType,
+        };
+      }
+    }
+    throw new Error('No audio URL or data returned from DashScope MiniMax');
+  }
+
+  if (profile.protocol === 'dashscope-qwen-tts' || profile.protocol === 'dashscope-cosyvoice') {
+    const endpoint = httpsUrl(
+      profile.baseUrl || defaultBaseUrlForProtocol(profile.protocol),
+      { allowLocalHttp: true }
+    ).href;
+    const res = await fetcher(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: profile.model,
+        input: {
+          text: cleanText,
+          voice: profile.voice || 'Cherry',
+          language_type: 'Chinese',
+        },
+        parameters: {
+          rate: profile.speed || 1.0,
+        },
+      }),
+      signal,
+    });
+    const payload = await res.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
+    if (!res.ok) {
+      throw new Error(`百炼语音合成失败 (HTTP ${res.status}): ${String(payload.message || '')}`);
+    }
+    const output = (payload.output || {}) as Record<string, unknown>;
+    const audioObj = (output.audio || {}) as { url?: string; data?: string };
+    const url = audioObj.url || (typeof output.audio_url === 'string' ? output.audio_url : '');
+    if (url) {
+      const audioRes = await fetcher(upgradeAliyunOssHttps(url), { signal });
+      if (!audioRes.ok) throw new Error(`下载音频失败 (HTTP ${audioRes.status})`);
+      return { bytes: new Uint8Array(await audioRes.arrayBuffer()), mimeType: 'audio/wav' };
+    }
+    if (audioObj.data) {
+      return { bytes: base64ToBytes(audioObj.data), mimeType: 'audio/wav' };
+    }
+    throw new Error('No audio returned from DashScope TTS');
+  }
+
+  // OpenAI-compatible TTS (also supports local Fish Speech / GPT-SoVITS / CosyVoice endpoints)
+  const base = httpsUrl(profile.baseUrl || defaultBaseUrlForProtocol('openai-tts'), {
+    allowLocalHttp: true,
+  }).href.replace(/\/$/, '');
+  const endpoint = base.endsWith('/audio/speech') ? base : `${base}/audio/speech`;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiKey.trim()) headers.Authorization = `Bearer ${apiKey.trim()}`;
+
+  const res = await fetcher(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: profile.model || 'tts-1',
+      input: cleanText,
+      voice: profile.voice || 'nova',
+      speed: profile.speed || 1.0,
+      response_format: profile.format || 'mp3',
+    }),
+    signal,
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`TTS 请求失败 (HTTP ${res.status}): ${errText.slice(0, 200)}`);
+  }
+  return {
+    bytes: new Uint8Array(await res.arrayBuffer()),
+    mimeType: res.headers.get('content-type') || 'audio/mpeg',
+  };
+}
+
+/**
+ * Split long chapter text into sentence-aligned chunks for TTS synthesis.
+ */
+export function splitTextIntoSpeechSegments(text: string, maxChars = 420): string[] {
+  const normalized = text.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return [];
+  const paragraphs = normalized.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const segments: string[] = [];
+  let buf = '';
+
+  for (const para of paragraphs) {
+    if (buf.length + para.length + 1 <= maxChars) {
+      buf = buf ? `${buf}\n${para}` : para;
+      continue;
+    }
+    if (buf) {
+      segments.push(buf);
+      buf = '';
+    }
+    if (para.length <= maxChars) {
+      buf = para;
+      continue;
+    }
+    // Split long paragraph by sentence punctuation
+    const sentences = para.match(/[^。！？!?\n]+[。！？!?\n]*/g) || [para];
+    for (const s of sentences) {
+      if (buf.length + s.length <= maxChars) {
+        buf += s;
+      } else {
+        if (buf) segments.push(buf.trim());
+        if (s.length > maxChars) {
+          for (let i = 0; i < s.length; i += maxChars) {
+            segments.push(s.slice(i, i + maxChars).trim());
+          }
+          buf = '';
+        } else {
+          buf = s;
+        }
+      }
+    }
+  }
+  if (buf.trim()) segments.push(buf.trim());
+  return segments;
+}

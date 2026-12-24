@@ -1,0 +1,546 @@
+import { decodeUtf8, encodeUtf8, safePath, sha256Hex } from '../crypto';
+import type { RemoteSourceAdapter } from '../sources/remote-sources';
+import type {
+  AnnotationRecord,
+  BackupConfig,
+  BookmarkRecord,
+  BookRecord,
+  ProviderProfile,
+  SourceProfile,
+  SyncConflictItem,
+  SyncResult,
+  TypographyPreset,
+} from '../types';
+
+const ID_RE = /^[a-f0-9]{64}$/;
+const BOOK_MANIFEST_RE = /^reader-book-(v2-)?([a-f0-9]{64})\.json$/;
+const EXTENDED_RE = /\.(?:azw|azw3|pdf)$/i;
+const JOURNAL_RE = /^reader-journal-([a-zA-Z0-9_-]+)\.json$/;
+const MAX_BOOK_BYTES = 128 * 1024 * 1024;
+
+export interface SyncPayloadState {
+  deviceId: string;
+  books: BookRecord[];
+  bookmarks: BookmarkRecord[];
+  annotations: AnnotationRecord[];
+  presets: TypographyPreset[];
+}
+
+export interface JournalRecord {
+  schema: number;
+  deviceId: string;
+  createdAt: string;
+  clock: Record<string, number>;
+  entries: Record<string, unknown>;
+}
+
+/**
+ * Deterministic canonical JSON stringify for conflict equality checks.
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  return (
+    '{' +
+    keys
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`)
+      .join(',') +
+    '}'
+  );
+}
+
+export function compareClocks(
+  a: Record<string, number>,
+  b: Record<string, number>
+): 'equal' | 'before' | 'after' | 'concurrent' {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  let aGreater = false;
+  let bGreater = false;
+  for (const k of keys) {
+    const va = a[k] || 0;
+    const vb = b[k] || 0;
+    if (va > vb) aGreater = true;
+    if (vb > va) bGreater = true;
+  }
+  if (!aGreater && !bGreater) return 'equal';
+  if (aGreater && !bGreater) return 'after';
+  if (bGreater && !aGreater) return 'before';
+  return 'concurrent';
+}
+
+export function mergeClocks(clocks: Array<Record<string, number>>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const c of clocks) {
+    for (const [k, v] of Object.entries(c)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        out[k] = Math.max(out[k] || 0, Math.floor(v));
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Project local portable state into xlp-universal-reader compatible sync keys.
+ */
+export function projectPortableEntries(
+  state: SyncPayloadState,
+  scopes: {
+    progress: boolean;
+    bookmarks: boolean;
+    annotations: boolean;
+    classifications: boolean;
+    presets: boolean;
+  }
+): Record<string, unknown> {
+  const entries: Record<string, unknown> = {};
+
+  for (const book of state.books) {
+    if (!ID_RE.test(book.id)) continue;
+    if (scopes.progress && book.progress) {
+      entries[`progress:${book.id}`] = {
+        chapter: book.progress.chapterIndex,
+        fraction: Number(book.progress.chapterFraction.toFixed(6)),
+        page: book.progress.page ?? null,
+        percent: Number(book.progress.percent.toFixed(4)),
+        updatedAt: book.progress.updatedAt,
+      };
+    }
+    if (scopes.classifications) {
+      entries[`classification:${book.id}`] = {
+        favorite: !!book.favorite,
+        category: book.category || '',
+        tags: (book.tags || []).slice(0, 12),
+      };
+    }
+  }
+
+  if (scopes.bookmarks) {
+    const grouped = new Map<string, BookmarkRecord[]>();
+    for (const bm of state.bookmarks) {
+      if (!ID_RE.test(bm.bookId)) continue;
+      const list = grouped.get(bm.bookId) || [];
+      list.push(bm);
+      grouped.set(bm.bookId, list);
+    }
+    for (const [bookId, list] of grouped.entries()) {
+      entries[`bookmarks:${bookId}`] = list.map((b) => ({
+        id: b.id,
+        chapterIndex: b.chapterIndex,
+        chapterFraction: b.chapterFraction,
+        page: b.page ?? null,
+        label: b.label,
+        excerpt: b.excerpt.slice(0, 240),
+        createdAt: b.createdAt,
+      }));
+    }
+  }
+
+  if (scopes.annotations) {
+    const grouped = new Map<string, AnnotationRecord[]>();
+    for (const an of state.annotations) {
+      if (!ID_RE.test(an.bookId)) continue;
+      const list = grouped.get(an.bookId) || [];
+      list.push(an);
+      grouped.set(an.bookId, list);
+    }
+    for (const [bookId, list] of grouped.entries()) {
+      entries[`annotations:${bookId}`] = list.map((a) => ({
+        id: a.id,
+        chapterIndex: a.chapterIndex,
+        chapterFraction: a.chapterFraction,
+        page: a.page ?? null,
+        quote: a.quote.slice(0, 800),
+        note: a.note.slice(0, 2000),
+        color: a.color,
+        createdAt: a.createdAt,
+        updatedAt: a.updatedAt,
+      }));
+    }
+  }
+
+  if (scopes.presets && state.presets.length) {
+    for (const preset of state.presets.slice(0, 5)) {
+      entries[`preset:${preset.id}`] = {
+        id: preset.id,
+        name: preset.name,
+        theme: preset.settings.theme,
+        readingMode: preset.settings.readingMode,
+        fontSize: preset.settings.fontSize,
+        lineHeight: preset.settings.lineHeight,
+        paragraphSpacing: preset.settings.paragraphSpacing,
+        marginHorizontal: preset.settings.marginHorizontal,
+        textIndent: preset.settings.textIndent,
+      };
+    }
+  }
+
+  return entries;
+}
+
+/**
+ * Pull remote causal journals, compute merged entries and detect true conflicts.
+ */
+export async function syncMetadataJournal(params: {
+  adapter: RemoteSourceAdapter;
+  directory: string;
+  deviceId: string;
+  localEntries: Record<string, unknown>;
+  baselineClock: Record<string, number>;
+  baselineEntries: Record<string, unknown>;
+  resolvedChoices?: Record<string, 'local' | 'remote'>;
+  signal?: AbortSignal;
+}): Promise<{
+  result: SyncResult;
+  mergedEntries: Record<string, unknown>;
+  nextClock: Record<string, number>;
+}> {
+  const dir = safePath(params.directory);
+  if (dir === '/') throw new Error('Choose a dedicated sync directory (not root /)');
+
+  await params.adapter.createDirectory(dir, { signal: params.signal }).catch(() => {});
+  const files = await params.adapter.list(dir, params.signal);
+  const journalFiles = files.filter((f) => f.kind === 'file' && JOURNAL_RE.test(f.name));
+
+  const remoteJournals: JournalRecord[] = [];
+  for (const jf of journalFiles.slice(-60)) {
+    params.signal?.throwIfAborted();
+    try {
+      const raw = await params.adapter.read(jf.path, { signal: params.signal, limit: 4 * 1024 * 1024 });
+      const parsed = JSON.parse(decodeUtf8(raw)) as JournalRecord;
+      if (parsed && typeof parsed === 'object' && parsed.entries && typeof parsed.entries === 'object') {
+        remoteJournals.push(parsed);
+      }
+    } catch {
+      // Skip unreadable or legacy malformed journal files
+    }
+  }
+
+  // Sort remote journals chronologically to determine latest remote value per key
+  remoteJournals.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  const remoteEntries: Record<string, unknown> = {};
+  const remoteKeyClocks: Record<string, Record<string, number>> = {};
+
+  for (const j of remoteJournals) {
+    for (const [k, v] of Object.entries(j.entries)) {
+      remoteEntries[k] = v;
+      remoteKeyClocks[k] = mergeClocks([remoteKeyClocks[k] || {}, j.clock || {}]);
+    }
+  }
+
+  const allKeys = new Set([
+    ...Object.keys(params.localEntries),
+    ...Object.keys(remoteEntries),
+  ]);
+
+  const mergedEntries: Record<string, unknown> = {};
+  const conflicts: SyncConflictItem[] = [];
+  let pulled = 0;
+  let pushed = 0;
+
+  for (const key of allKeys) {
+    const hasLocal = Object.prototype.hasOwnProperty.call(params.localEntries, key);
+    const hasRemote = Object.prototype.hasOwnProperty.call(remoteEntries, key);
+    const localVal = params.localEntries[key];
+    const remoteVal = remoteEntries[key];
+    const baseVal = params.baselineEntries[key];
+
+    if (hasLocal && !hasRemote) {
+      mergedEntries[key] = localVal;
+      pushed++;
+      continue;
+    }
+    if (!hasLocal && hasRemote) {
+      mergedEntries[key] = remoteVal;
+      pulled++;
+      continue;
+    }
+
+    const localStr = canonicalJson(localVal);
+    const remoteStr = canonicalJson(remoteVal);
+    if (localStr === remoteStr) {
+      mergedEntries[key] = localVal;
+      continue;
+    }
+
+    const baseStr = baseVal !== undefined ? canonicalJson(baseVal) : null;
+    if (baseStr === localStr) {
+      // Only remote changed
+      mergedEntries[key] = remoteVal;
+      pulled++;
+      continue;
+    }
+    if (baseStr === remoteStr) {
+      // Only local changed
+      mergedEntries[key] = localVal;
+      pushed++;
+      continue;
+    }
+
+    // Both sides diverged -> check user explicit resolution or emit conflict
+    const choice = params.resolvedChoices?.[key];
+    if (choice === 'local') {
+      mergedEntries[key] = localVal;
+      pushed++;
+    } else if (choice === 'remote') {
+      mergedEntries[key] = remoteVal;
+      pulled++;
+    } else {
+      conflicts.push({
+        key,
+        label: key,
+        localValue: localVal,
+        remoteValue: remoteVal,
+      });
+    }
+  }
+
+  const observedClock = mergeClocks([
+    params.baselineClock,
+    ...remoteJournals.map((j) => j.clock || {}),
+  ]);
+
+  if (conflicts.length > 0) {
+    return {
+      result: {
+        pulled,
+        pushed: 0,
+        conflicts,
+        syncedAt: new Date().toISOString(),
+      },
+      mergedEntries,
+      nextClock: observedClock,
+    };
+  }
+
+  const nextClock = {
+    ...observedClock,
+    [params.deviceId]: (observedClock[params.deviceId] || 0) + 1,
+  };
+
+  if (pushed > 0 || (params.resolvedChoices && Object.keys(params.resolvedChoices).length > 0)) {
+    const now = new Date().toISOString();
+    const record: JournalRecord = {
+      schema: 1,
+      deviceId: params.deviceId,
+      createdAt: now,
+      clock: nextClock,
+      entries: mergedEntries,
+    };
+    const payloadBytes = encodeUtf8(JSON.stringify(record));
+    const digest = (await sha256Hex(payloadBytes)).slice(0, 12);
+    const fileName = `reader-journal-${Date.now()}-${params.deviceId.slice(0, 8)}-${digest}.json`;
+    const targetPath = safePath(`${dir}/${fileName}`);
+    await params.adapter.writeImmutable(targetPath, payloadBytes, { signal: params.signal });
+  }
+
+  return {
+    result: {
+      pulled,
+      pushed,
+      conflicts: [],
+      syncedAt: new Date().toISOString(),
+    },
+    mergedEntries,
+    nextClock,
+  };
+}
+
+// ---------- BookSync: Content-addressed original book cache (compatible with desktop S08/S15) ----------
+
+export interface RemoteBookManifest {
+  schema: 1;
+  id: string;
+  name: string;
+  size: number;
+  extended?: boolean;
+}
+
+export class BookSyncClient {
+  private readonly dir: string;
+  constructor(private readonly adapter: RemoteSourceAdapter, directory: string) {
+    this.dir = safePath(directory);
+    if (this.dir === '/') throw new Error('Choose a dedicated book sync directory');
+  }
+
+  private objectPath(id: string, suffix: 'json' | 'bin', extended = false): string {
+    if (!ID_RE.test(id)) throw new Error('Invalid book content SHA-256');
+    return `${this.dir}/reader-book-${extended ? 'v2-' : ''}${id}.${suffix}`;
+  }
+
+  async list(signal?: AbortSignal): Promise<RemoteBookManifest[]> {
+    const entries = await this.adapter.list(this.dir, signal);
+    const manifests = entries.filter((e) => e.kind === 'file' && BOOK_MANIFEST_RE.test(e.name));
+    const out: RemoteBookManifest[] = [];
+    for (const item of manifests.slice(0, 200)) {
+      signal?.throwIfAborted();
+      const match = BOOK_MANIFEST_RE.exec(item.name);
+      if (!match) continue;
+      const extended = !!match[1];
+      const id = match[2];
+      try {
+        const raw = await this.adapter.read(item.path, { signal, limit: 8192 });
+        const parsed = JSON.parse(decodeUtf8(raw)) as RemoteBookManifest;
+        if (parsed.schema === 1 && parsed.id === id) {
+          out.push({ ...parsed, extended });
+        }
+      } catch {
+        // skip invalid manifest
+      }
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async upload(id: string, fileName: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void> {
+    if (!ID_RE.test(id)) throw new Error('Invalid SHA-256 id');
+    if (bytes.byteLength > MAX_BOOK_BYTES) throw new Error('Book exceeds 128 MiB limit');
+    if ((await sha256Hex(bytes)) !== id) throw new Error('Local book SHA-256 mismatch');
+
+    await this.adapter.createDirectory(this.dir, { signal }).catch(() => {});
+    const extended = EXTENDED_RE.test(fileName);
+    const binPath = this.objectPath(id, 'bin', extended);
+    const metaPath = this.objectPath(id, 'json', extended);
+
+    await this.adapter.writeImmutable(binPath, bytes, { signal });
+    const manifest: RemoteBookManifest = {
+      schema: 1,
+      id,
+      name: fileName,
+      size: bytes.byteLength,
+    };
+    await this.adapter.writeImmutable(metaPath, encodeUtf8(JSON.stringify(manifest)), { signal });
+  }
+
+  async download(id: string, extended = false, signal?: AbortSignal): Promise<{ manifest: RemoteBookManifest; bytes: Uint8Array }> {
+    const metaRaw = await this.adapter.read(this.objectPath(id, 'json', extended), { signal, limit: 8192 });
+    const manifest = JSON.parse(decodeUtf8(metaRaw)) as RemoteBookManifest;
+    const bytes = await this.adapter.read(this.objectPath(id, 'bin', extended), { signal, limit: manifest.size });
+    if (bytes.byteLength !== manifest.size || (await sha256Hex(bytes)) !== id) {
+      throw new Error('Downloaded book integrity check failed');
+    }
+    return { manifest, bytes };
+  }
+}
+
+// ---------- Full Backup & One-Click Restore (compatible with Desktop Extension S208) ----------
+
+export interface FullBackupSnapshot {
+  schema: 1;
+  app: string;
+  createdAt: string;
+  books: BookRecord[];
+  bookmarks: BookmarkRecord[];
+  annotations: AnnotationRecord[];
+  presets: TypographyPreset[];
+  sources: SourceProfile[];
+  providers: ProviderProfile[];
+  secrets?: Record<string, string>;
+}
+
+export interface BackupIndexEntry {
+  id: string;
+  fileName: string;
+  createdAt: string;
+  bookCount: number;
+  sizeBytes: number;
+}
+
+export async function runFullBackup(params: {
+  adapter: RemoteSourceAdapter;
+  config: BackupConfig;
+  snapshot: FullBackupSnapshot;
+  readBookBytes: (bookId: string) => Promise<Uint8Array | null>;
+  signal?: AbortSignal;
+}): Promise<BackupIndexEntry> {
+  const dir = safePath(params.config.backupDir || '/xlp-reader-backup');
+  const booksDir = safePath(`${dir}/books`);
+  await params.adapter.createDirectory(dir, { signal: params.signal }).catch(() => {});
+  if (params.config.includeBooks) {
+    await params.adapter.createDirectory(booksDir, { signal: params.signal }).catch(() => {});
+    const existing = new Set(
+      (await params.adapter.list(booksDir, params.signal).catch(() => [])).map((e) => e.name)
+    );
+    for (const book of params.snapshot.books) {
+      params.signal?.throwIfAborted();
+      const targetName = `${book.id}.bin`;
+      if (existing.has(targetName)) continue;
+      const bytes = await params.readBookBytes(book.id);
+      if (bytes && bytes.byteLength <= MAX_BOOK_BYTES) {
+        await params.adapter.writeImmutable(`${booksDir}/${targetName}`, bytes, {
+          signal: params.signal,
+        });
+      }
+    }
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const fileName = `snapshot-${stamp}.json`;
+  const payload = encodeUtf8(JSON.stringify(params.snapshot));
+  await params.adapter.writeImmutable(`${dir}/${fileName}`, payload, { signal: params.signal });
+
+  return {
+    id: stamp,
+    fileName,
+    createdAt: params.snapshot.createdAt,
+    bookCount: params.snapshot.books.length,
+    sizeBytes: payload.byteLength,
+  };
+}
+
+export async function listFullBackups(
+  adapter: RemoteSourceAdapter,
+  backupDir: string,
+  signal?: AbortSignal
+): Promise<BackupIndexEntry[]> {
+  const dir = safePath(backupDir || '/xlp-reader-backup');
+  const entries = await adapter.list(dir, signal);
+  return entries
+    .filter((e) => e.kind === 'file' && /^snapshot-.*\.json$/i.test(e.name))
+    .map((e) => ({
+      id: e.name.replace(/^snapshot-|\.json$/gi, ''),
+      fileName: e.name,
+      createdAt: String(e.mtime || e.name.replace(/^snapshot-|\.json$/gi, '')),
+      bookCount: 0,
+      sizeBytes: e.size || 0,
+    }))
+    .sort((a, b) => b.fileName.localeCompare(a.fileName));
+}
+
+export async function restoreFullBackup(params: {
+  adapter: RemoteSourceAdapter;
+  backupDir: string;
+  fileName: string;
+  writeBookBytes: (bookId: string, bytes: Uint8Array) => Promise<void>;
+  hasBookBytes: (bookId: string) => Promise<boolean>;
+  signal?: AbortSignal;
+}): Promise<{ snapshot: FullBackupSnapshot; downloadedBooks: number }> {
+  const dir = safePath(params.backupDir || '/xlp-reader-backup');
+  const raw = await params.adapter.read(`${dir}/${params.fileName}`, {
+    signal: params.signal,
+    limit: 32 * 1024 * 1024,
+  });
+  const snapshot = JSON.parse(decodeUtf8(raw)) as FullBackupSnapshot;
+  let downloadedBooks = 0;
+
+  const booksDir = safePath(`${dir}/books`);
+  for (const book of snapshot.books || []) {
+    params.signal?.throwIfAborted();
+    if (!ID_RE.test(book.id)) continue;
+    if (await params.hasBookBytes(book.id)) continue;
+    try {
+      const bytes = await params.adapter.read(`${booksDir}/${book.id}.bin`, {
+        signal: params.signal,
+        limit: MAX_BOOK_BYTES,
+      });
+      if ((await sha256Hex(bytes)) === book.id) {
+        await params.writeBookBytes(book.id, bytes);
+        downloadedBooks++;
+      }
+    } catch {
+      // Book binary may not be included in backup
+    }
+  }
+
+  return { snapshot, downloadedBooks };
+}
