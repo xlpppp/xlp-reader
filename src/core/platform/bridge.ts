@@ -487,13 +487,20 @@ export async function nativeFetch(url: string, init: RequestInit = {}): Promise<
     dataType = 'formData';
   }
 
+  const acceptHeader = (headers['Accept'] || headers['accept'] || '').toLowerCase();
+  const isTextualRequest =
+    acceptHeader.includes('application/json') ||
+    acceptHeader.includes('application/xml') ||
+    acceptHeader.includes('text/') ||
+    (init.method || 'GET').toUpperCase() === 'PROPFIND';
+
   const response = await CapacitorHttp.request({
     url,
     method: (init.method || 'GET').toUpperCase(),
     headers,
     data,
     dataType,
-    responseType: 'arraybuffer',
+    responseType: isTextualRequest ? 'text' : 'arraybuffer',
     disableRedirects: init.redirect === 'error',
   });
 
@@ -508,16 +515,31 @@ export async function nativeFetch(url: string, init: RequestInit = {}): Promise<
     }
   }
 
-  const rawBytes =
-    typeof response.data === 'string'
-      ? base64ToBytes(response.data)
-      : response.data instanceof Uint8Array
-        ? response.data
-        : new TextEncoder().encode(
-            typeof response.data === 'object' && response.data !== null
-              ? JSON.stringify(response.data)
-              : String(response.data ?? '')
-          );
+  const contentType = (respHeaders.get('content-type') || '').toLowerCase();
+  const isTextualResponse =
+    isTextualRequest ||
+    contentType.includes('application/json') ||
+    contentType.includes('xml') ||
+    contentType.includes('text/');
+
+  let rawBytes: Uint8Array;
+  if (response.data instanceof Uint8Array) {
+    rawBytes = response.data;
+  } else if (typeof response.data === 'object' && response.data !== null) {
+    rawBytes = new TextEncoder().encode(JSON.stringify(response.data));
+  } else if (typeof response.data === 'string') {
+    if (isTextualResponse) {
+      rawBytes = new TextEncoder().encode(response.data);
+    } else {
+      try {
+        rawBytes = base64ToBytes(response.data);
+      } catch {
+        rawBytes = new TextEncoder().encode(response.data);
+      }
+    }
+  } else {
+    rawBytes = new Uint8Array(0);
+  }
 
   const ok = response.status >= 200 && response.status < 300;
   return {

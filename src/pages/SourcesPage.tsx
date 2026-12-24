@@ -47,6 +47,7 @@ export const SourcesPage: React.FC = () => {
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [memos, setMemos] = useState<MemoNote[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
   const [filterText, setFilterText] = useState('');
   const [newMemoText, setNewMemoText] = useState('');
@@ -57,6 +58,7 @@ export const SourcesPage: React.FC = () => {
   const loadSeafileRepoList = async () => {
     if (!activeSource || activeSource.type !== 'seafile') return;
     setLoading(true);
+    setLoadError(null);
     try {
       const secret = await getSourceSecret(activeSource.id);
       const repos = await fetchSeafileRepos({ baseUrl: activeSource.baseUrl, token: secret });
@@ -64,7 +66,9 @@ export const SourcesPage: React.FC = () => {
       setShowRepoPicker(true);
       setEntries([]);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '获取 Seafile 资料库列表失败');
+      const msg = err instanceof Error ? err.message : '获取 Seafile 资料库列表失败';
+      setLoadError(msg);
+      showToast(msg);
     } finally {
       setLoading(false);
     }
@@ -73,6 +77,7 @@ export const SourcesPage: React.FC = () => {
   const loadDirectory = async (path = currentPath, repoOverride?: string) => {
     if (!activeSource) return;
     setLoading(true);
+    setLoadError(null);
     try {
       const secret = await getSourceSecret(activeSource.id);
       if (activeSource.type === 'memos') {
@@ -110,7 +115,9 @@ export const SourcesPage: React.FC = () => {
         setMemos([]);
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '连接文件源失败');
+      const msg = err instanceof Error ? err.message : '连接文件源失败';
+      setLoadError(msg);
+      showToast(msg);
     } finally {
       setLoading(false);
     }
@@ -272,6 +279,20 @@ export const SourcesPage: React.FC = () => {
                 </button>
               ))}
             </div>
+
+            {/* Error Banner with Retry */}
+            {loadError && (
+              <div className="p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs flex items-center justify-between gap-2">
+                <span className="break-all">{loadError}</span>
+                <button
+                  type="button"
+                  onClick={() => (showRepoPicker ? void loadSeafileRepoList() : void loadDirectory(currentPath))}
+                  className="px-3 py-1 rounded-lg bg-rose-600 text-white shrink-0 font-medium"
+                >
+                  重试
+                </button>
+              </div>
+            )}
 
             {/* Seafile All Libraries Picker */}
             {activeSource?.type === 'seafile' && showRepoPicker && (

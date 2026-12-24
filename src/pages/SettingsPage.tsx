@@ -8,6 +8,7 @@ import {
   HardDrive,
   HardDriveUpload,
   KeyRound,
+  Pencil,
   Plus,
   RefreshCw,
   ScanFace,
@@ -97,6 +98,7 @@ export const SettingsPage: React.FC = () => {
   const [section, setSection] = useState<'general' | 'sources' | 'ai' | 'sync'>('general');
 
   // New/Edit Source form
+  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [srcType, setSrcType] = useState<RemoteSourceType>('seafile');
   const [srcName, setSrcName] = useState('');
   const [srcUrl, setSrcUrl] = useState('');
@@ -173,27 +175,53 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const resetSourceForm = () => {
+    setEditingSourceId(null);
+    setSrcName('');
+    setSrcUrl('');
+    setSrcRepoId('');
+    setSrcRoot('/');
+    setSrcUser('');
+    setSrcSecret('');
+    setSeafilePassword('');
+    setSeafileRepoOptions([]);
+  };
+
+  const handleStartEditSource = async (profile: SourceProfile) => {
+    setEditingSourceId(profile.id);
+    setSrcType(profile.type);
+    setSrcName(profile.name);
+    setSrcUrl(profile.baseUrl);
+    setSrcRepoId(profile.repoId || '');
+    setSrcRoot(profile.rootPath || '/');
+    setSrcUser(profile.username || '');
+    setSeafilePassword('');
+    const savedSecret = await getSourceSecret(profile.id);
+    setSrcSecret(savedSecret || '');
+    showToast(`正在编辑「${profile.name}」`);
+  };
+
   const handleSaveSource = async () => {
     if (!srcName.trim() || !srcUrl.trim()) {
       showToast('请填写文件源名称和服务器地址');
       return;
     }
+    const existing = editingSourceId ? sources.find((s) => s.id === editingSourceId) : undefined;
     const profile: SourceProfile = {
-      id: createId('src'),
+      id: existing?.id || createId('src'),
       name: srcName.trim(),
       type: srcType,
       baseUrl: srcUrl.trim(),
       repoId: srcType === 'seafile' ? srcRepoId.trim() : undefined,
       rootPath: srcRoot.trim() || '/',
       username: srcUser.trim() || undefined,
+      favoriteDirs: existing?.favoriteDirs,
+      fileOrigins: existing?.fileOrigins,
       updatedAt: new Date().toISOString(),
     };
     await saveSource(profile, srcSecret);
-    setSrcName('');
-    setSrcUrl('');
-    setSrcRepoId('');
-    setSrcSecret('');
-    showToast('已保存文件源（凭据已存入安全存储）');
+    resetSourceForm();
+    showToast(existing ? '已更新文件源配置' : '已保存文件源（凭据已存入安全存储）');
   };
 
   const handleTestSource = async (profile: SourceProfile) => {
@@ -203,6 +231,9 @@ export const SettingsPage: React.FC = () => {
       if (profile.type === 'memos') {
         const list = await new MemosSource({ baseUrl: profile.baseUrl, token: secret }).list();
         showToast(`连接成功！读取到 ${list.length} 条 Memo`);
+      } else if (profile.type === 'seafile' && !profile.repoId) {
+        const repos = await fetchSeafileRepos({ baseUrl: profile.baseUrl, token: secret });
+        showToast(`连接成功！共可访问 ${repos.length} 个资料库`);
       } else {
         const list = await createRemoteAdapter(profile, secret).list('/');
         showToast(`连接成功！根目录共 ${list.length} 项`);
@@ -429,7 +460,7 @@ export const SettingsPage: React.FC = () => {
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.1.0 · 兼容桌面扩展 S215 协议</p>
+        <p className="text-xs opacity-60">v1.2.0 · 兼容桌面扩展 S215 协议</p>
       </header>
 
       {/* Section Tabs */}
@@ -646,8 +677,21 @@ export const SettingsPage: React.FC = () => {
         {/* Remote File Sources */}
         {section === 'sources' && (
           <div className="space-y-4">
-            <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
-              <h2 className="text-sm font-bold">添加远程文件源</h2>
+            <section className="rounded-2xl app-card border p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold">
+                  {editingSourceId ? `编辑远程文件源` : '添加远程文件源'}
+                </h2>
+                {editingSourceId && (
+                  <button
+                    type="button"
+                    onClick={resetSourceForm}
+                    className="text-xs text-amber-600 font-medium"
+                  >
+                    取消编辑
+                  </button>
+                )}
+              </div>
               <div className="grid grid-cols-3 gap-2">
                 {(['seafile', 'webdav', 'memos'] as const).map((tp) => (
                   <button
@@ -774,7 +818,7 @@ export const SettingsPage: React.FC = () => {
                 className="w-full py-2.5 rounded-xl bg-amber-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
               >
                 <Plus className="w-4 h-4" />
-                保存文件源
+                {editingSourceId ? '保存修改' : '保存文件源'}
               </button>
             </section>
 
@@ -783,15 +827,24 @@ export const SettingsPage: React.FC = () => {
               {sources.map((s) => (
                 <div
                   key={s.id}
-                  className="p-3.5 rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 flex items-center justify-between gap-2"
+                  className="p-3.5 rounded-2xl app-card border flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0">
                     <div className="text-sm font-semibold truncate">{s.name}</div>
-                    <div className="text-[11px] text-neutral-500 truncate">
+                    <div className="text-[11px] opacity-60 truncate">
                       {s.type.toUpperCase()} · {s.baseUrl}
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleStartEditSource(s)}
+                      className="p-1.5 rounded-lg bg-black/5 dark:bg-white/10"
+                      aria-label="编辑文件源"
+                      title="编辑"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
                     <button
                       type="button"
                       disabled={testingSrc}
@@ -802,8 +855,11 @@ export const SettingsPage: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void deleteSource(s.id)}
-                      className="p-1.5 text-neutral-400 hover:text-red-500"
+                      onClick={() => {
+                        if (editingSourceId === s.id) resetSourceForm();
+                        void deleteSource(s.id);
+                      }}
+                      className="p-1.5 opacity-55 hover:text-red-500"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>

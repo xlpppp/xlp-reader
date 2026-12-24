@@ -83,6 +83,14 @@ body,
   padding: 0;
   overscroll-behavior-y: none;
   -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* Prevent iOS WKWebView auto-zoom on form focus (requires >= 16px) */
+input,
+textarea,
+select {
+  font-size: 16px !important;
 }
 
 .pt-safe {

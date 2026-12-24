@@ -56,7 +56,11 @@ export const ReaderPage: React.FC = () => {
   const activeFormat = book?.format || directBook?.format || 'txt';
 
   const [parsed, setParsed] = useState<ParsedBook | null>(null);
+  const [loadedChapter, setLoadedChapter] = useState<ParsedBook['chapters'][number] | null>(null);
+  const [chapterLoading, setChapterLoading] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [parseStage, setParseStage] = useState('正在准备打开...');
+  const [parsePercent, setParsePercent] = useState(10);
   const [chapterIdx, setChapterIdx] = useState(0);
   const [pageIdx, setPageIdx] = useState(0);
   const [totalChapterPages, setTotalChapterPages] = useState(1);
@@ -94,11 +98,18 @@ export const ReaderPage: React.FC = () => {
   const fontCss =
     FONT_OPTIONS.find((f) => f.id === activeTypography.fontFamily)?.css || FONT_OPTIONS[1].css;
 
+  const isLandscape = vpSize.w > vpSize.h && vpSize.w >= 560;
   const isDualPage =
     activeTypography.readingMode === 'paginated' &&
     activeTypography.landscapeDualPage &&
-    vpSize.w > vpSize.h &&
-    vpSize.w >= 600;
+    isLandscape;
+
+  const padLeft = isLandscape
+    ? activeTypography.landscapeMarginLeft ?? 56
+    : activeTypography.marginHorizontal;
+  const padRight = isLandscape
+    ? activeTypography.landscapeMarginRight ?? 32
+    : activeTypography.marginHorizontal;
 
   const bookBookmarks = useMemo(
     () => (book ? bookmarks.filter((b) => b.bookId === book.id) : []),
@@ -128,6 +139,9 @@ export const ReaderPage: React.FC = () => {
     let cancelled = false;
     (async () => {
       setLoading(true);
+      setLoadedChapter(null);
+      setParseStage('正在读取本地文件...');
+      setParsePercent(12);
       try {
         const bytes = book ? await getBookBytes(book.id) : directBook?.bytes || null;
         const fileName = book ? book.fileName : directBook!.fileName;
@@ -136,7 +150,12 @@ export const ReaderPage: React.FC = () => {
           setOpenBookId(null);
           return;
         }
-        const p = await parseBook(activeFormat, fileName, bytes);
+        const p = await parseBook(activeFormat, fileName, bytes, (stage, pct) => {
+          if (!cancelled) {
+            setParseStage(stage);
+            setParsePercent(pct);
+          }
+        });
         if (cancelled) return;
         setParsed(p);
 
@@ -185,7 +204,32 @@ export const ReaderPage: React.FC = () => {
   }, [parsed, chapterIdx, theme.isDark, activeTypography.readingMode]);
 
   const totalChapters = parsed?.chapters.length || 1;
-  const currentChapter = parsed?.chapters[chapterIdx];
+  const currentChapter = loadedChapter || parsed?.chapters[chapterIdx];
+
+  // Lazy-load current chapter (and prefetch next chapter) for instant EPUB/MOBI rendering
+  useEffect(() => {
+    if (!parsed || parsed.format === 'pdf') return;
+    const ch = parsed.chapters[chapterIdx];
+    if (!ch) return;
+    if (ch.html !== undefined || !parsed.loadChapter) {
+      setLoadedChapter(ch);
+      return;
+    }
+    let cancelled = false;
+    setChapterLoading(true);
+    void parsed.loadChapter(chapterIdx).then((resolved) => {
+      if (cancelled) return;
+      setLoadedChapter(resolved);
+      setChapterLoading(false);
+      // Prefetch next chapter silently in background
+      if (chapterIdx + 1 < parsed.chapters.length && parsed.loadChapter) {
+        void parsed.loadChapter(chapterIdx + 1).catch(() => {});
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [parsed, chapterIdx]);
 
   const saveChapterProgress = useCallback(
     (idx: number, fraction: number) => {
@@ -234,13 +278,18 @@ export const ReaderPage: React.FC = () => {
     activeTypography.fontSize,
     activeTypography.lineHeight,
     activeTypography.marginHorizontal,
+    activeTypography.landscapeMarginLeft,
+    activeTypography.landscapeMarginRight,
     activeTypography.paragraphSpacing,
     activeTypography.fontFamily,
     activeTypography.textIndent,
     isDualPage,
+    isLandscape,
     vpSize.w,
     vpSize.h,
     pendingLastPage,
+    loadedChapter?.id,
+    loadedChapter?.html,
   ]);
 
   // Restore scroll position in scroll mode
@@ -567,9 +616,20 @@ export const ReaderPage: React.FC = () => {
       )}
 
       {/* Main Content Area */}
-      {loading ? (
-        <div className="flex-1 flex items-center justify-center text-sm opacity-65">
-          正在解析《{activeTitle}》...
+      {loading || chapterLoading ? (
+        <div className="flex-1 flex flex-col items-center justify-center px-8 gap-3">
+          <div className="text-sm font-medium opacity-85 truncate max-w-xs">
+            《{activeTitle}》
+          </div>
+          <div className="w-56 h-1.5 rounded-full bg-black/10 dark:bg-white/15 overflow-hidden">
+            <div
+              className="h-full bg-amber-600 transition-all duration-200 rounded-full"
+              style={{ width: `${chapterLoading ? 88 : Math.max(8, parsePercent)}%` }}
+            />
+          </div>
+          <div className="text-xs opacity-60 tabular-nums">
+            {chapterLoading ? '正在加载当前章节...' : `${parseStage} ${parsePercent}%`}
+          </div>
         </div>
       ) : parsed?.format === 'pdf' && parsed.pdfBytes ? (
         <PdfReaderView
@@ -613,12 +673,12 @@ export const ReaderPage: React.FC = () => {
               {
                 height: '100%',
                 columnWidth: isDualPage
-                  ? `${Math.floor((vpSize.w - activeTypography.marginHorizontal * 4) / 2)}px`
-                  : `${Math.max(200, vpSize.w - activeTypography.marginHorizontal * 2)}px`,
-                columnGap: `${activeTypography.marginHorizontal * 2}px`,
+                  ? `${Math.max(160, Math.floor((vpSize.w - padLeft - padRight - 36) / 2))}px`
+                  : `${Math.max(200, vpSize.w - padLeft - padRight)}px`,
+                columnGap: isDualPage ? '36px' : `${padLeft + padRight}px`,
                 columnFill: 'auto',
-                paddingLeft: `${activeTypography.marginHorizontal}px`,
-                paddingRight: `${activeTypography.marginHorizontal}px`,
+                paddingLeft: `${padLeft}px`,
+                paddingRight: `${padRight}px`,
                 paddingTop: '12px',
                 paddingBottom: '18px',
                 fontFamily: fontCss,
@@ -651,8 +711,8 @@ export const ReaderPage: React.FC = () => {
                 fontFamily: fontCss,
                 fontSize: `${activeTypography.fontSize}px`,
                 lineHeight: activeTypography.lineHeight,
-                paddingLeft: `${activeTypography.marginHorizontal}px`,
-                paddingRight: `${activeTypography.marginHorizontal}px`,
+                paddingLeft: `${padLeft}px`,
+                paddingRight: `${padRight}px`,
                 '--reader-para-spacing': `${activeTypography.paragraphSpacing}px`,
               } as React.CSSProperties
             }
@@ -1031,7 +1091,7 @@ export const ReaderPage: React.FC = () => {
             </div>
 
             <div className="flex items-center justify-between">
-              <span>左右边距 ({activeTypography.marginHorizontal}px)</span>
+              <span>竖屏左右边距 ({activeTypography.marginHorizontal}px)</span>
               <input
                 type="range"
                 min={12}
@@ -1040,6 +1100,32 @@ export const ReaderPage: React.FC = () => {
                 value={activeTypography.marginHorizontal}
                 onChange={(e) => updateTypography({ marginHorizontal: Number(e.target.value) })}
                 className="w-40 accent-amber-600"
+              />
+            </div>
+
+            <div className="flex items-center justify-between">
+              <span>横屏左边距·避灵动岛 ({activeTypography.landscapeMarginLeft ?? 56}px)</span>
+              <input
+                type="range"
+                min={16}
+                max={120}
+                step={4}
+                value={activeTypography.landscapeMarginLeft ?? 56}
+                onChange={(e) => updateTypography({ landscapeMarginLeft: Number(e.target.value) })}
+                className="w-36 accent-amber-600"
+              />
+            </div>
+
+            <div className="flex items-center justify-between">
+              <span>横屏右边距 ({activeTypography.landscapeMarginRight ?? 32}px)</span>
+              <input
+                type="range"
+                min={16}
+                max={120}
+                step={4}
+                value={activeTypography.landscapeMarginRight ?? 32}
+                onChange={(e) => updateTypography({ landscapeMarginRight: Number(e.target.value) })}
+                className="w-36 accent-amber-600"
               />
             </div>
           </div>

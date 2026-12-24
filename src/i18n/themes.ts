@@ -179,6 +179,8 @@ export const DEFAULT_TYPOGRAPHY: TypographySettings = {
   lineHeight: 1.78,
   paragraphSpacing: 14,
   marginHorizontal: 20,
+  landscapeMarginLeft: 56,
+  landscapeMarginRight: 32,
   textIndent: false,
   tapToTurn: true,
   landscapeDualPage: true,

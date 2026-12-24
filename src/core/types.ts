@@ -89,7 +89,9 @@ export interface TypographySettings {
   fontSize: number; // 13 - 30 px
   lineHeight: number; // 1.3 - 2.3
   paragraphSpacing: number; // 4 - 28 px
-  marginHorizontal: number; // 12 - 48 px
+  marginHorizontal: number; // 12 - 48 px (portrait)
+  landscapeMarginLeft: number; // 16 - 120 px (avoid Dynamic Island on left)
+  landscapeMarginRight: number; // 16 - 120 px
   textIndent: boolean;
   tapToTurn: boolean;
   landscapeDualPage: boolean;
@@ -239,6 +241,8 @@ export interface ParsedBook {
   author: string;
   coverDataUrl?: string;
   chapters: ParsedChapter[];
+  /** Lazy chapter loader for fast EPUB/MOBI opening */
+  loadChapter?: (index: number) => Promise<ParsedChapter>;
   /** Present for PDF books rendered via PDF.js */
   pdfBytes?: Uint8Array;
   /** Present for EPUB/Foliate books */

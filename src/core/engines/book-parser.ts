@@ -254,13 +254,41 @@ export function parseTxtBook(fileName: string, bytes: Uint8Array): ParsedBook {
   };
 }
 
+export type ParseProgressCallback = (stage: string, percent: number) => void;
+
+interface FoliateTocItem {
+  label?: string;
+  href?: string;
+  subitems?: FoliateTocItem[];
+}
+
+function flattenToc(items: FoliateTocItem[] | undefined, level = 1): Array<{ label: string; href: string; level: number }> {
+  if (!Array.isArray(items)) return [];
+  const out: Array<{ label: string; href: string; level: number }> = [];
+  for (const item of items) {
+    if (item?.label) {
+      out.push({
+        label: item.label.trim(),
+        href: String(item.href || '').split('#')[0],
+        level,
+      });
+    }
+    if (item?.subitems?.length) {
+      out.push(...flattenToc(item.subitems, Math.min(level + 1, 3)));
+    }
+  }
+  return out;
+}
+
 /**
- * Parse EPUB / MOBI / AZW3 using bundled Foliate-js vendor modules in public/vendor/foliate/.
+ * Parse EPUB / MOBI / AZW3 using bundled Foliate-js with LAZY per-chapter loading
+ * so even 500-chapter EPUB books open in milliseconds instead of decoding every chapter upfront.
  */
 async function parseFoliateBook(
   format: 'epub' | 'mobi' | 'azw3',
   fileName: string,
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  onProgress?: ParseProgressCallback
 ): Promise<ParsedBook> {
   const titleFallback = fileName.replace(/\.(epub|mobi|azw3|azw)$/i, '');
   const copy = new Uint8Array(bytes.byteLength);
@@ -268,7 +296,7 @@ async function parseFoliateBook(
   const file = new File([copy], fileName);
 
   try {
-    // Dynamically import bundled Foliate-js from public/vendor/foliate/view.js or epub.js / mobi.js
+    onProgress?.('正在加载电子书引擎...', 15);
     const base = new URL('./vendor/foliate/', window.location.href).href;
     let book: Record<string, unknown> | null = null;
 
@@ -277,9 +305,10 @@ async function parseFoliateBook(
         import(/* @vite-ignore */ `${base}epub.js`),
         import(/* @vite-ignore */ `${base}vendor/zip.js`),
       ]);
+      onProgress?.('正在读取 EPUB 压缩目录...', 35);
       const reader = new zipMod.ZipReader(new zipMod.BlobReader(file));
       const entries = await reader.getEntries();
-      const map = new Map<string, { getData: (w: unknown) => Promise<unknown> }>();
+      const map = new Map<string, { getData: (w: unknown) => Promise<unknown>; uncompressedSize?: number }>();
       for (const entry of entries) {
         map.set(entry.filename, entry);
       }
@@ -295,13 +324,12 @@ async function parseFoliateBook(
           if (!e) return null;
           return (await e.getData(new zipMod.BlobWriter(type))) as Blob;
         },
-        getSize: (name: string) => {
-          const e = entries.find((x: { filename: string; uncompressedSize?: number }) => x.filename === name);
-          return e?.uncompressedSize ?? 0;
-        },
+        getSize: (name: string) => map.get(name)?.uncompressedSize ?? 0,
       };
+      onProgress?.('正在解析书籍元数据与目录...', 60);
       book = await new EPUB(loader).init();
     } else {
+      onProgress?.('正在解析 Kindle 电子书结构...', 45);
       const { MOBI } = await import(/* @vite-ignore */ `${base}mobi.js`);
       const { unzlibSync } = await import(/* @vite-ignore */ `${base}vendor/fflate.js`).catch(() => ({
         unzlibSync: undefined,
@@ -310,6 +338,8 @@ async function parseFoliateBook(
     }
 
     if (!book) throw new Error('Failed to initialize Foliate book');
+    onProgress?.('正在提取封面与章节列表...', 80);
+
     const meta = (book.metadata || {}) as { title?: unknown; author?: unknown };
     const title =
       typeof meta.title === 'string'
@@ -341,15 +371,52 @@ async function parseFoliateBook(
 
     const sections = (book.sections || []) as Array<{
       id?: string;
+      linear?: string;
       createDocument?: () => Promise<Document>;
       load?: () => Promise<string>;
     }>;
 
-    const toc = (book.toc || []) as Array<{ label?: string; href?: string }>;
-    const chapters: ParsedChapter[] = [];
+    const flatToc = flattenToc(book.toc as FoliateTocItem[] | undefined);
+    const tocByHref = new Map<string, { label: string; level: number }>();
+    for (const item of flatToc) {
+      if (item.href && !tocByHref.has(item.href)) {
+        tocByHref.set(item.href, { label: item.label, level: item.level });
+      }
+    }
 
-    for (let i = 0; i < sections.length; i++) {
-      const sec = sections[i];
+    // Build lightweight chapter skeletons immediately (O(N) string work, <5ms)
+    const chapters: ParsedChapter[] = sections.map((sec, idx) => {
+      const idStr = String(sec.id || `ch-${idx}`);
+      const matchedToc =
+        tocByHref.get(idStr) ||
+        flatToc[idx] ||
+        undefined;
+      return {
+        index: idx,
+        id: idStr,
+        title: matchedToc?.label || `第 ${idx + 1} 章`,
+        level: matchedToc?.level || 1,
+        html: undefined,
+        text: '',
+      };
+    });
+
+    const chapterCache = new Map<number, ParsedChapter>();
+
+    const loadChapter = async (index: number): Promise<ParsedChapter> => {
+      const cached = chapterCache.get(index);
+      if (cached) return cached;
+
+      const sec = sections[index];
+      const skeleton = chapters[index] || {
+        index,
+        id: `ch-${index}`,
+        title: `第 ${index + 1} 章`,
+        level: 1,
+        text: '',
+      };
+      if (!sec) return skeleton;
+
       let rawHtml = '';
       let plainText = '';
       try {
@@ -370,48 +437,55 @@ async function parseFoliateBook(
           rawHtml = tmp.body?.innerHTML || rawHtml;
           plainText = tmp.body?.textContent || '';
         }
-      } catch {
-        continue;
+      } catch (err) {
+        rawHtml = `<p>本章加载失败：${escapeHtml(err instanceof Error ? err.message : String(err))}</p>`;
+        plainText = '';
       }
 
       const cleanHtml = sanitizePublicationHtml(rawHtml);
       const cleanText = plainText.replace(/\s+/g, ' ').trim();
-      if (!cleanText && !cleanHtml.includes('<img')) continue;
-
-      const tocTitle = toc[i]?.label?.trim();
       const firstHeading =
-        new DOMParser()
-          .parseFromString(cleanHtml, 'text/html')
-          .querySelector('h1, h2, h3')
-          ?.textContent?.trim() || '';
+        typeof DOMParser !== 'undefined'
+          ? new DOMParser()
+              .parseFromString(cleanHtml, 'text/html')
+              .querySelector('h1, h2, h3')
+              ?.textContent?.trim() || ''
+          : '';
 
-      chapters.push({
-        index: chapters.length,
-        id: sec.id || `ch-${i}`,
-        title: tocTitle || firstHeading || `第 ${chapters.length + 1} 章`,
-        level: 1,
-        html: cleanHtml,
+      const resolved: ParsedChapter = {
+        ...skeleton,
+        title:
+          skeleton.title.startsWith('第 ') && firstHeading
+            ? firstHeading
+            : skeleton.title,
+        html: cleanHtml || '<p>（本章为空或仅包含封面图像）</p>',
         text: cleanText,
-      });
-    }
+      };
+
+      chapters[index] = resolved;
+      chapterCache.set(index, resolved);
+      return resolved;
+    };
 
     if (chapters.length === 0) {
       chapters.push({
         index: 0,
         id: 'empty',
-        title: title,
+        title,
         level: 1,
         html: '<p>本书未检测到可显示的文本章节（可能受 DRM 加密保护）。</p>',
         text: '本书未检测到可显示的文本章节。',
       });
     }
 
+    onProgress?.('解析完成', 100);
     return {
       format,
       title,
       author,
       coverDataUrl,
       chapters,
+      loadChapter,
       rawBytes: bytes,
     };
   } catch (err) {
@@ -446,11 +520,23 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 export async function parseBook(
   format: BookFormat,
   fileName: string,
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  onProgress?: ParseProgressCallback
 ): Promise<ParsedBook> {
-  if (format === 'md') return parseMarkdownBook(fileName, bytes);
-  if (format === 'txt') return parseTxtBook(fileName, bytes);
+  if (format === 'md') {
+    onProgress?.('正在解析 Markdown 与数学公式...', 50);
+    const res = parseMarkdownBook(fileName, bytes);
+    onProgress?.('解析完成', 100);
+    return res;
+  }
+  if (format === 'txt') {
+    onProgress?.('正在智能识别编码与章节...', 50);
+    const res = parseTxtBook(fileName, bytes);
+    onProgress?.('解析完成', 100);
+    return res;
+  }
   if (format === 'pdf') {
+    onProgress?.('正在初始化 PDF 引擎...', 100);
     return {
       format: 'pdf',
       title: fileName.replace(/\.pdf$/i, ''),
@@ -459,5 +545,5 @@ export async function parseBook(
       pdfBytes: bytes,
     };
   }
-  return parseFoliateBook(format, fileName, bytes);
+  return parseFoliateBook(format, fileName, bytes, onProgress);
 }
