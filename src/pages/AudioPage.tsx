@@ -184,7 +184,7 @@ export const AudioPage: React.FC = () => {
   }, [audioSpeed]);
 
   return (
-    <div className="flex flex-col h-full bg-[#f6f5f0] dark:bg-[#111214] text-[#1c1b18] dark:text-[#eceae4]">
+    <div className="flex flex-col h-full app-shell-bg">
       <audio
         ref={audioElRef}
         onEnded={() => {

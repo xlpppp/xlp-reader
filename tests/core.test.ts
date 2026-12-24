@@ -23,7 +23,10 @@ import {
   splitTextIntoSpeechSegments,
   synthesizeSpeech,
 } from '../src/core/ai-tts/providers';
-import type { RemoteSourceAdapter } from '../src/core/sources/remote-sources';
+import {
+  fetchSeafileRepos,
+  type RemoteSourceAdapter,
+} from '../src/core/sources/remote-sources';
 import type { BookRecord, RemoteEntry } from '../src/core/types';
 
 function createMemoryRemote(): RemoteSourceAdapter & { files: Map<string, Uint8Array> } {
@@ -142,8 +145,9 @@ describe('cross-device causal journal sync', () => {
 
     const entriesA = projectPortableEntries(
       { deviceId: 'dev-a', books: [book], bookmarks: [], annotations: [], presets: [] },
-      { progress: true, bookmarks: true, annotations: true, classifications: true, presets: false }
+      { shelf: true, progress: true, bookmarks: true, annotations: true, classifications: true, presets: false }
     );
+    expect(entriesA[`shelf:${bookId}`]).toBeDefined();
 
     const pushRes = await syncMetadataJournal({
       adapter: remote,
@@ -214,6 +218,29 @@ describe('AI & TTS DashScope MiniMax compatibility', () => {
     });
     expect(res.bytes).toEqual(hexToBytes(fakeHex));
     expect(res.mimeType).toBe('audio/mpeg');
+  });
+
+  it('lists all Seafile libraries via /api2/repos/', async () => {
+    const repos = await fetchSeafileRepos({
+      baseUrl: 'https://cloud.example.com',
+      token: 'tok-demo',
+      fetcher: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        async arrayBuffer() { return new ArrayBuffer(0); },
+        async text() { return ''; },
+        async json<T>() {
+          return [
+            { id: '11111111-1111-1111-1111-111111111111', name: '电子书库', size: 1024, encrypted: false, permission: 'rw', type: 'repo' },
+            { id: '22222222-2222-2222-2222-222222222222', name: '私人文档', size: 2048, encrypted: true, permission: 'r', type: 'repo' },
+          ] as T;
+        },
+      }),
+    });
+    expect(repos.length).toBe(2);
+    expect(repos[0].name).toBe('电子书库');
+    expect(repos[1].encrypted).toBe(true);
   });
 
   it('splits long Chinese text cleanly into TTS segments', () => {

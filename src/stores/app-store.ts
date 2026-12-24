@@ -14,15 +14,18 @@ import { parseBook } from '../core/engines/book-parser';
 import { DEFAULT_PRESETS, DEFAULT_TYPOGRAPHY } from '../i18n/themes';
 import type {
   AnnotationRecord,
+  AppSkinId,
   AppThemeMode,
   AudioTrackItem,
   BackupConfig,
   BookmarkRecord,
   BookRecord,
   BookSourceRef,
+  DirectBookSession,
   Locale,
   ProviderProfile,
   ReadingProgress,
+  SecurityConfig,
   SourceProfile,
   SyncConfig,
   TypographyPreset,
@@ -35,6 +38,8 @@ interface PersistedData {
   deviceId: string;
   locale: Locale;
   appTheme: AppThemeMode;
+  appSkin: AppSkinId;
+  securityConfig: SecurityConfig;
   books: BookRecord[];
   bookmarks: BookmarkRecord[];
   annotations: AnnotationRecord[];
@@ -66,6 +71,7 @@ const DEFAULT_BACKUP_CONFIG: BackupConfig = {
 const DEFAULT_SYNC_CONFIG: SyncConfig = {
   sourceId: '',
   syncDir: '/xlp-reader-sync',
+  syncShelf: true,
   syncProgress: true,
   syncBookmarks: true,
   syncAnnotations: true,
@@ -75,10 +81,17 @@ const DEFAULT_SYNC_CONFIG: SyncConfig = {
   lastSyncedAt: '',
 };
 
+const DEFAULT_SECURITY_CONFIG: SecurityConfig = {
+  biometricLockEnabled: false,
+  lockTimeoutSec: 0,
+};
+
 export interface AppStoreState extends PersistedData {
   hydrated: boolean;
   activeTab: 'library' | 'sources' | 'audio' | 'settings';
   openBookId: string | null;
+  directBook: DirectBookSession | null;
+  isLocked: boolean;
   toastMessage: string | null;
 
   // Audio player state
@@ -92,9 +105,14 @@ export interface AppStoreState extends PersistedData {
   persist(): Promise<void>;
   setActiveTab(tab: 'library' | 'sources' | 'audio' | 'settings'): void;
   setOpenBookId(id: string | null): void;
+  openDirectBook(session: DirectBookSession | null): void;
+  saveDirectBookToLibrary(): Promise<BookRecord | null>;
   showToast(msg: string): void;
   setLocale(locale: Locale): void;
   setAppTheme(mode: AppThemeMode): void;
+  setAppSkin(skin: AppSkinId): void;
+  updateSecurityConfig(patch: Partial<SecurityConfig>): void;
+  setLocked(locked: boolean): void;
 
   // Books
   importBookBytes(
@@ -160,6 +178,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   deviceId: createId('ios'),
   locale: 'zh-CN',
   appTheme: 'system',
+  appSkin: 'ivory',
+  securityConfig: { ...DEFAULT_SECURITY_CONFIG },
   books: [],
   bookmarks: [],
   annotations: [],
@@ -176,6 +196,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   activeTab: 'library',
   openBookId: null,
+  directBook: null,
+  isLocked: false,
   toastMessage: null,
 
   audioQueue: [],
@@ -193,6 +215,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           deviceId: parsed.deviceId || createId('dev'),
           locale: parsed.locale === 'en' ? 'en' : 'zh-CN',
           appTheme: parsed.appTheme || 'system',
+          appSkin: parsed.appSkin || 'ivory',
+          securityConfig: { ...DEFAULT_SECURITY_CONFIG, ...(parsed.securityConfig || {}) },
+          isLocked: Boolean(parsed.securityConfig?.biometricLockEnabled),
           books: Array.isArray(parsed.books) ? parsed.books : [],
           bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
           annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
@@ -223,6 +248,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       deviceId: s.deviceId,
       locale: s.locale,
       appTheme: s.appTheme,
+      appSkin: s.appSkin,
+      securityConfig: s.securityConfig,
       books: s.books,
       bookmarks: s.bookmarks,
       annotations: s.annotations,
@@ -249,12 +276,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const now = new Date().toISOString();
       set((s) => ({
         openBookId: id,
+        directBook: null,
         books: s.books.map((b) => (b.id === id ? { ...b, lastOpenedAt: now } : b)),
       }));
       void get().persist();
     } else {
       set({ openBookId: null });
     }
+  },
+
+  openDirectBook(session) {
+    set({ directBook: session, openBookId: null });
+  },
+
+  async saveDirectBookToLibrary() {
+    const direct = get().directBook;
+    if (!direct) return null;
+    const rec = await get().importBookBytes(direct.fileName, direct.bytes, direct.sourceRef);
+    set({ directBook: null, openBookId: rec.id });
+    return rec;
   },
 
   showToast(msg) {
@@ -269,8 +309,34 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   setAppTheme(appTheme) {
-    set({ appTheme });
+    set((s) => {
+      let nextSkin = s.appSkin;
+      if (appTheme === 'dark' && ['ivory', 'apricot', 'celadon'].includes(nextSkin)) {
+        nextSkin = 'charcoal';
+      } else if (appTheme === 'light' && ['charcoal', 'midnight', 'espresso'].includes(nextSkin)) {
+        nextSkin = 'ivory';
+      }
+      return { appTheme, appSkin: nextSkin };
+    });
     void get().persist();
+  },
+
+  setAppSkin(appSkin) {
+    const darkSkins: AppSkinId[] = ['charcoal', 'midnight', 'espresso'];
+    set({
+      appSkin,
+      appTheme: darkSkins.includes(appSkin) ? 'dark' : 'light',
+    });
+    void get().persist();
+  },
+
+  updateSecurityConfig(patch) {
+    set((s) => ({ securityConfig: { ...s.securityConfig, ...patch } }));
+    void get().persist();
+  },
+
+  setLocked(isLocked) {
+    set({ isLocked });
   },
 
   async importBookBytes(fileName, bytes, sourceRef) {
@@ -300,7 +366,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     let author = '';
     let coverDataUrl: string | undefined;
 
-    if (format === 'md' || format === 'txt' || format === 'epub' || format === 'mobi' || format === 'azw3') {
+    // Fast-path: skip blocking full-book parse during import for large files (> 2 MiB);
+    // metadata & cover will be extracted lazily on first open so large imports complete immediately.
+    if (
+      bytes.byteLength <= 2 * 1024 * 1024 &&
+      (format === 'md' || format === 'txt' || format === 'epub' || format === 'mobi' || format === 'azw3')
+    ) {
       try {
         const parsed = await parseBook(format, fileName, bytes);
         if (parsed.title) title = parsed.title;
@@ -528,7 +599,51 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   applySyncedEntries(entries, nextClock) {
     const now = new Date().toISOString();
     set((s) => {
-      const nextBooks = s.books.map((book) => {
+      const bookMap = new Map(s.books.map((b) => [b.id, { ...b }]));
+
+      // Merge remote shelf entries (including cover, title, author, favorite, tags, reading progress)
+      for (const [key, val] of Object.entries(entries)) {
+        if (!key.startsWith('shelf:') || !val || typeof val !== 'object') continue;
+        const remoteBook = val as Partial<BookRecord> & { id?: string };
+        const id = remoteBook.id || key.slice('shelf:'.length);
+        if (!id) continue;
+        const existing = bookMap.get(id);
+        if (existing) {
+          bookMap.set(id, {
+            ...existing,
+            title: remoteBook.title || existing.title,
+            author: remoteBook.author || existing.author,
+            favorite: typeof remoteBook.favorite === 'boolean' ? remoteBook.favorite : existing.favorite,
+            category: typeof remoteBook.category === 'string' ? remoteBook.category : existing.category,
+            tags: Array.isArray(remoteBook.tags) ? remoteBook.tags : existing.tags,
+            coverDataUrl: remoteBook.coverDataUrl || existing.coverDataUrl,
+            progress: remoteBook.progress || existing.progress,
+          });
+        } else if (remoteBook.fileName && remoteBook.format) {
+          bookMap.set(id, {
+            id,
+            fileName: remoteBook.fileName,
+            title: remoteBook.title || remoteBook.fileName,
+            author: remoteBook.author || '',
+            format: remoteBook.format,
+            size: remoteBook.size || 0,
+            addedAt: remoteBook.addedAt || now,
+            lastOpenedAt: remoteBook.lastOpenedAt || now,
+            favorite: Boolean(remoteBook.favorite),
+            category: remoteBook.category || '',
+            tags: Array.isArray(remoteBook.tags) ? remoteBook.tags : [],
+            coverDataUrl: remoteBook.coverDataUrl,
+            progress: remoteBook.progress || {
+              chapterIndex: 0,
+              chapterFraction: 0,
+              percent: 0,
+              updatedAt: now,
+            },
+          });
+        }
+      }
+
+      const nextBooks = Array.from(bookMap.values()).map((book) => {
         let updated = { ...book };
         const prog = entries[`progress:${book.id}`] as
           | { chapter?: number; fraction?: number; page?: number | null; percent?: number; updatedAt?: string }

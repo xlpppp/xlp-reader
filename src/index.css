@@ -1,6 +1,72 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 @import "katex/dist/katex.min.css";
 @import "highlight.js/styles/github-dark-dimmed.min.css";
+
+:root,
+html[data-app-skin="ivory"] {
+  --app-bg: #f6f5f0;
+  --app-surface: #ffffff;
+  --app-text: #1c1b18;
+  --app-muted: #73706a;
+  --app-border: rgba(0, 0, 0, 0.07);
+  --app-accent: #d97706;
+}
+
+html[data-app-skin="apricot"] {
+  --app-bg: #f7efe1;
+  --app-surface: #fdf8ef;
+  --app-text: #35281c;
+  --app-muted: #7f6b56;
+  --app-border: rgba(120, 75, 30, 0.12);
+  --app-accent: #c2410c;
+}
+
+html[data-app-skin="celadon"] {
+  --app-bg: #e9f2eb;
+  --app-surface: #f5faf6;
+  --app-text: #1b2c20;
+  --app-muted: #526a58;
+  --app-border: rgba(25, 90, 50, 0.11);
+  --app-accent: #15803d;
+}
+
+html[data-app-skin="charcoal"] {
+  --app-bg: #111214;
+  --app-surface: #1b1d21;
+  --app-text: #eceae4;
+  --app-muted: #989aa3;
+  --app-border: rgba(255, 255, 255, 0.09);
+  --app-accent: #f59e0b;
+}
+
+html[data-app-skin="midnight"] {
+  --app-bg: #0d1526;
+  --app-surface: #162138;
+  --app-text: #e2ecfb;
+  --app-muted: #8ea3c2;
+  --app-border: rgba(148, 184, 238, 0.14);
+  --app-accent: #38bdf8;
+}
+
+html[data-app-skin="espresso"] {
+  --app-bg: #1a1512;
+  --app-surface: #251e19;
+  --app-text: #f0e6dc;
+  --app-muted: #a69586;
+  --app-border: rgba(255, 224, 195, 0.1);
+  --app-accent: #fb923c;
+}
+
+.app-shell-bg {
+  background-color: var(--app-bg);
+  color: var(--app-text);
+}
+
+.app-card {
+  background-color: var(--app-surface);
+  border-color: var(--app-border);
+}
 
 :root {
   --sat: env(safe-area-inset-top, 0px);

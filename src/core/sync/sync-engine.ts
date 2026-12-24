@@ -87,6 +87,7 @@ export function mergeClocks(clocks: Array<Record<string, number>>): Record<strin
 export function projectPortableEntries(
   state: SyncPayloadState,
   scopes: {
+    shelf?: boolean;
     progress: boolean;
     bookmarks: boolean;
     annotations: boolean;
@@ -98,6 +99,24 @@ export function projectPortableEntries(
 
   for (const book of state.books) {
     if (!ID_RE.test(book.id)) continue;
+    if (scopes.shelf) {
+      entries[`shelf:${book.id}`] = {
+        id: book.id,
+        fileName: book.fileName,
+        title: book.title,
+        author: book.author,
+        format: book.format,
+        size: book.size,
+        addedAt: book.addedAt,
+        lastOpenedAt: book.lastOpenedAt || book.addedAt,
+        favorite: !!book.favorite,
+        category: book.category || '',
+        tags: (book.tags || []).slice(0, 12),
+        coverDataUrl:
+          book.coverDataUrl && book.coverDataUrl.length <= 262144 ? book.coverDataUrl : undefined,
+        progress: book.progress,
+      };
+    }
     if (scopes.progress && book.progress) {
       entries[`progress:${book.id}`] = {
         chapter: book.progress.chapterIndex,

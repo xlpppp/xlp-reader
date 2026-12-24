@@ -10,7 +10,38 @@ interface NativeKeychainPlugin {
   remove(options: { key: string }): Promise<void>;
 }
 
+interface NativeBiometricPlugin {
+  isAvailable(): Promise<{ available: boolean; biometryType: string }>;
+  authenticate(options: { reason: string }): Promise<{ success: boolean; error?: string }>;
+}
+
 const NativeKeychain = registerPlugin<NativeKeychainPlugin>('XlpKeychain');
+const NativeBiometric = registerPlugin<NativeBiometricPlugin>('XlpBiometric');
+
+export async function checkBiometricAvailable(): Promise<{ available: boolean; biometryType: string }> {
+  if (!isNative()) {
+    return { available: false, biometryType: 'web' };
+  }
+  try {
+    return await NativeBiometric.isAvailable();
+  } catch {
+    return { available: false, biometryType: 'none' };
+  }
+}
+
+export async function authenticateBiometric(reason: string): Promise<{ success: boolean; error?: string }> {
+  if (!isNative()) {
+    return { success: true };
+  }
+  try {
+    return await NativeBiometric.authenticate({ reason });
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : '生物识别验证失败',
+    };
+  }
+}
 
 export function isNative(): boolean {
   try {
@@ -146,15 +177,40 @@ function openBlobDb(): Promise<IDBDatabase> {
   });
 }
 
+const WRITE_CHUNK_BYTES = 768 * 1024; // 768 KiB (multiple of 3 bytes for lossless base64 chunks)
+
 export async function writeBinaryFile(relPath: string, bytes: Uint8Array): Promise<void> {
   const clean = relPath.replace(/^\/+/, '');
   if (isNative()) {
-    await Filesystem.writeFile({
-      path: `xlp-reader/${clean}`,
-      data: bytesToBase64(bytes),
-      directory: Directory.Data,
-      recursive: true,
-    });
+    const fullPath = `xlp-reader/${clean}`;
+    if (bytes.byteLength <= WRITE_CHUNK_BYTES) {
+      await Filesystem.writeFile({
+        path: fullPath,
+        data: bytesToBase64(bytes),
+        directory: Directory.Data,
+        recursive: true,
+      });
+      return;
+    }
+    // Chunked write to prevent WKWebView / Capacitor bridge freeze on large PDF/EPUB/TXT files
+    for (let offset = 0; offset < bytes.byteLength; offset += WRITE_CHUNK_BYTES) {
+      const slice = bytes.subarray(offset, Math.min(offset + WRITE_CHUNK_BYTES, bytes.byteLength));
+      const b64 = bytesToBase64(slice);
+      if (offset === 0) {
+        await Filesystem.writeFile({
+          path: fullPath,
+          data: b64,
+          directory: Directory.Data,
+          recursive: true,
+        });
+      } else {
+        await Filesystem.appendFile({
+          path: fullPath,
+          data: b64,
+          directory: Directory.Data,
+        });
+      }
+    }
     return;
   }
   const db = await openBlobDb();
@@ -164,6 +220,131 @@ export async function writeBinaryFile(relPath: string, bytes: Uint8Array): Promi
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('IndexedDB write failed'));
   });
+}
+
+export async function getCacheStats(): Promise<{
+  booksBytes: number;
+  booksCount: number;
+  audioBytes: number;
+  audioCount: number;
+  tempBytes: number;
+  tempCount: number;
+  totalBytes: number;
+}> {
+  const stats = {
+    booksBytes: 0,
+    booksCount: 0,
+    audioBytes: 0,
+    audioCount: 0,
+    tempBytes: 0,
+    tempCount: 0,
+    totalBytes: 0,
+  };
+
+  if (isNative()) {
+    const scanDir = async (sub: 'books' | 'audio' | 'temp') => {
+      try {
+        const res = await Filesystem.readdir({
+          path: `xlp-reader/${sub}`,
+          directory: Directory.Data,
+        });
+        let bytes = 0;
+        let count = 0;
+        for (const f of res.files) {
+          if (f.type === 'file') {
+            bytes += f.size || 0;
+            count++;
+          }
+        }
+        return { bytes, count };
+      } catch {
+        return { bytes: 0, count: 0 };
+      }
+    };
+    const [b, a, t] = await Promise.all([scanDir('books'), scanDir('audio'), scanDir('temp')]);
+    stats.booksBytes = b.bytes;
+    stats.booksCount = b.count;
+    stats.audioBytes = a.bytes;
+    stats.audioCount = a.count;
+    stats.tempBytes = t.bytes;
+    stats.tempCount = t.count;
+    stats.totalBytes = b.bytes + a.bytes + t.bytes;
+    return stats;
+  }
+
+  try {
+    const db = await openBlobDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const key = String(cursor.key);
+        const val = cursor.value;
+        const size = val instanceof Uint8Array ? val.byteLength : val instanceof ArrayBuffer ? val.byteLength : 0;
+        if (key.startsWith('books/')) {
+          stats.booksBytes += size;
+          stats.booksCount++;
+        } else if (key.startsWith('audio/')) {
+          stats.audioBytes += size;
+          stats.audioCount++;
+        } else {
+          stats.tempBytes += size;
+          stats.tempCount++;
+        }
+        stats.totalBytes += size;
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    // ignore
+  }
+  return stats;
+}
+
+export async function clearCacheBucket(bucket: 'audio' | 'temp' | 'books'): Promise<void> {
+  if (isNative()) {
+    try {
+      await Filesystem.rmdir({
+        path: `xlp-reader/${bucket}`,
+        directory: Directory.Data,
+        recursive: true,
+      });
+    } catch {
+      // ignore if directory does not exist
+    }
+    return;
+  }
+
+  try {
+    const db = await openBlobDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const key = String(cursor.key);
+        if (key.startsWith(`${bucket}/`) || (bucket === 'temp' && !key.startsWith('books/') && !key.startsWith('audio/'))) {
+          cursor.delete();
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    // ignore
+  }
 }
 
 export async function readBinaryFile(relPath: string): Promise<Uint8Array | null> {

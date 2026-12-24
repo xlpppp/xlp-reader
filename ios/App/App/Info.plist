@@ -49,6 +49,8 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSFaceIDUsageDescription</key>
+	<string>使用面容 ID 解锁您的 Xlp Reader 私人书库</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
@@ -66,8 +68,32 @@
 				<string>com.adobe.pdf</string>
 				<string>public.plain-text</string>
 				<string>net.daringfireball.markdown</string>
+				<string>org.xlp.reader.mobi</string>
+				<string>public.data</string>
+				<string>public.item</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.xlp.reader.mobi</string>
+			<key>UTTypeDescription</key>
+			<string>Kindle Ebook</string>
+			<key>UTTypeConformsTo</key>
+			<array>
 				<string>public.data</string>
 			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mobi</string>
+					<string>azw</string>
+					<string>azw3</string>
+				</array>
+			</dict>
 		</dict>
 	</array>
 </dict>

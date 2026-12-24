@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   FilePlus2,
+  FolderOpen,
   Grid2X2,
   Heart,
   List,
@@ -11,7 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useAppStore } from '../stores/app-store';
-import { formatBytes } from '../core/crypto';
+import { detectBookFormat, formatBytes } from '../core/crypto';
 import { hapticImpact } from '../core/platform/bridge';
 import { t } from '../i18n/themes';
 import type { BookFormat, BookRecord } from '../core/types';
@@ -30,6 +31,7 @@ export const LibraryPage: React.FC = () => {
     books,
     locale,
     importBookBytes,
+    openDirectBook,
     setOpenBookId,
     toggleFavorite,
     deleteBook,
@@ -38,10 +40,12 @@ export const LibraryPage: React.FC = () => {
   } = useAppStore();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const directInputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'fav' | BookFormat>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [importing, setImporting] = useState(false);
+  const [importLabel, setImportLabel] = useState('');
 
   const recentBook = useMemo(() => {
     if (!books.length) return null;
@@ -70,13 +74,38 @@ export const LibraryPage: React.FC = () => {
       );
   }, [books, query, filter]);
 
+  const handleDirectRead = async (files: FileList | null) => {
+    if (!files || !files.length) return;
+    const file = files[0];
+    const format = detectBookFormat(file.name);
+    if (!format) {
+      showToast(`暂不支持该文件格式：${file.name}`);
+      return;
+    }
+    try {
+      setImporting(true);
+      setImportLabel('读取中...');
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      openDirectBook({ fileName: file.name, format, bytes });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '直接读取失败');
+    } finally {
+      setImporting(false);
+      setImportLabel('');
+      if (directInputRef.current) directInputRef.current.value = '';
+    }
+  };
+
   const handleFilesSelected = async (files: FileList | null) => {
     if (!files || !files.length) return;
     setImporting(true);
     let imported = 0;
     let firstBook: BookRecord | null = null;
     try {
-      for (const file of Array.from(files)) {
+      const list = Array.from(files);
+      for (let i = 0; i < list.length; i++) {
+        const file = list[i];
+        setImportLabel(`导入 ${i + 1}/${list.length}`);
         const bytes = new Uint8Array(await file.arrayBuffer());
         const rec = await importBookBytes(file.name, bytes);
         if (!firstBook) firstBook = rec;
@@ -91,38 +120,56 @@ export const LibraryPage: React.FC = () => {
       showToast(err instanceof Error ? err.message : '导入失败');
     } finally {
       setImporting(false);
+      setImportLabel('');
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
   return (
-    <div className="flex flex-col h-full bg-[#f6f5f0] dark:bg-[#111214] text-[#1c1b18] dark:text-[#eceae4]">
+    <div className="flex flex-col h-full app-shell-bg">
       {/* Header */}
-      <header className="pt-safe px-5 pb-3 flex items-center justify-between sticky top-0 z-10 bg-[#f6f5f0]/85 dark:bg-[#111214]/85 backdrop-blur-xl">
+      <header className="pt-safe px-5 pb-3 flex items-center justify-between sticky top-0 z-10 app-shell-bg/90 backdrop-blur-xl">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">{t(locale, 'tabLibrary')}</h1>
-          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+          <p className="text-xs opacity-60">
             Xlp Reader · {books.length} 本藏书
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => setViewMode((v) => (v === 'grid' ? 'list' : 'grid'))}
-            className="p-2.5 rounded-full bg-white dark:bg-neutral-800 shadow-xs border border-black/5 dark:border-white/10"
+            className="p-2 rounded-full app-card shadow-xs border"
             aria-label="切换视图"
           >
             {viewMode === 'grid' ? <List className="w-4 h-4" /> : <Grid2X2 className="w-4 h-4" />}
           </button>
           <button
             type="button"
+            onClick={() => directInputRef.current?.click()}
+            disabled={importing}
+            className="flex items-center gap-1 px-3 py-2 rounded-full app-card border text-xs font-semibold active:scale-95 transition"
+            title="不导入书架直接阅读"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
+            <span>直读</span>
+          </button>
+          <button
+            type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={importing}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-amber-600 hover:bg-amber-700 active:scale-95 transition text-white text-xs font-semibold shadow-sm"
+            className="flex items-center gap-1 px-3 py-2 rounded-full bg-amber-600 hover:bg-amber-700 active:scale-95 transition text-white text-xs font-semibold shadow-sm"
           >
-            <FilePlus2 className="w-4 h-4" />
-            <span>{importing ? '导入中...' : t(locale, 'importBook')}</span>
+            <FilePlus2 className="w-3.5 h-3.5" />
+            <span>{importing ? importLabel || '处理中...' : t(locale, 'importBook')}</span>
           </button>
+          <input
+            ref={directInputRef}
+            type="file"
+            accept=".md,.markdown,.txt,.epub,.mobi,.azw,.azw3,.pdf"
+            className="hidden"
+            onChange={(e) => void handleDirectRead(e.target.files)}
+          />
           <input
             ref={fileInputRef}
             type="file"

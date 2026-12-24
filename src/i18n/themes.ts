@@ -1,4 +1,64 @@
-import type { Locale, ReaderThemeId, TypographyPreset, TypographySettings } from '../core/types';
+import type { AppSkinId, Locale, ReaderThemeId, TypographyPreset, TypographySettings } from '../core/types';
+
+export interface AppSkinSpec {
+  id: AppSkinId;
+  nameZh: string;
+  nameEn: string;
+  isDark: boolean;
+  swatch: string;
+  accent: string;
+}
+
+export const APP_SKINS: Record<AppSkinId, AppSkinSpec> = {
+  ivory: {
+    id: 'ivory',
+    nameZh: '雅致浅白',
+    nameEn: 'Ivory',
+    isDark: false,
+    swatch: '#f6f5f0',
+    accent: '#d97706',
+  },
+  apricot: {
+    id: 'apricot',
+    nameZh: '暖杏米白',
+    nameEn: 'Apricot',
+    isDark: false,
+    swatch: '#f7efe1',
+    accent: '#c2410c',
+  },
+  celadon: {
+    id: 'celadon',
+    nameZh: '青黛浅绿',
+    nameEn: 'Celadon',
+    isDark: false,
+    swatch: '#e9f2eb',
+    accent: '#15803d',
+  },
+  charcoal: {
+    id: 'charcoal',
+    nameZh: '深邃炭黑',
+    nameEn: 'Charcoal',
+    isDark: true,
+    swatch: '#141518',
+    accent: '#f59e0b',
+  },
+  midnight: {
+    id: 'midnight',
+    nameZh: '午夜星蓝',
+    nameEn: 'Midnight',
+    isDark: true,
+    swatch: '#0d1526',
+    accent: '#38bdf8',
+  },
+  espresso: {
+    id: 'espresso',
+    nameZh: '暗夜暖棕',
+    nameEn: 'Espresso',
+    isDark: true,
+    swatch: '#1a1512',
+    accent: '#fb923c',
+  },
+};
 
 export interface ReaderThemeSpec {
   id: ReaderThemeId;
@@ -113,7 +173,7 @@ export const FONT_OPTIONS: Array<{ id: string; label: string; css: string }> = [
 
 export const DEFAULT_TYPOGRAPHY: TypographySettings = {
   theme: 'paper',
-  readingMode: 'scroll',
+  readingMode: 'paginated',
   fontFamily: 'system-sans',
   fontSize: 18,
   lineHeight: 1.78,
@@ -121,6 +181,7 @@ export const DEFAULT_TYPOGRAPHY: TypographySettings = {
   marginHorizontal: 20,
   textIndent: false,
   tapToTurn: true,
+  landscapeDualPage: true,
 };
 
 export const DEFAULT_PRESETS: TypographyPreset[] = [

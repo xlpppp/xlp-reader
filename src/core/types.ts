@@ -4,6 +4,14 @@ export type Locale = 'zh-CN' | 'en';
 
 export type AppThemeMode = 'system' | 'light' | 'dark';
 
+export type AppSkinId =
+  | 'ivory'
+  | 'apricot'
+  | 'celadon'
+  | 'charcoal'
+  | 'midnight'
+  | 'espresso';
+
 export type ReaderThemeId =
   | 'paper'
   | 'warm'
@@ -84,6 +92,7 @@ export interface TypographySettings {
   marginHorizontal: number; // 12 - 48 px
   textIndent: boolean;
   tapToTurn: boolean;
+  landscapeDualPage: boolean;
 }
 
 export interface TypographyPreset {
@@ -159,6 +168,7 @@ export interface BackupConfig {
 export interface SyncConfig {
   sourceId: string;
   syncDir: string;
+  syncShelf: boolean;
   syncProgress: boolean;
   syncBookmarks: boolean;
   syncAnnotations: boolean;
@@ -166,6 +176,37 @@ export interface SyncConfig {
   syncPresets: boolean;
   syncBookFiles: boolean;
   lastSyncedAt: string;
+}
+
+export interface SecurityConfig {
+  biometricLockEnabled: boolean;
+  lockTimeoutSec: number; // 0 = immediate on resume, 60 = after 1 min
+}
+
+export interface SeafileRepoInfo {
+  id: string;
+  name: string;
+  size: number;
+  encrypted: boolean;
+  permission: string;
+  type: string;
+}
+
+export interface CacheStats {
+  booksBytes: number;
+  booksCount: number;
+  audioBytes: number;
+  audioCount: number;
+  tempBytes: number;
+  tempCount: number;
+  totalBytes: number;
+}
+
+export interface DirectBookSession {
+  fileName: string;
+  format: BookFormat;
+  bytes: Uint8Array;
+  sourceRef?: BookSourceRef;
 }
 
 export interface SyncConflictItem {

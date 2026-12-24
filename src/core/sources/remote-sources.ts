@@ -1,6 +1,6 @@
 import { httpsUrl, safePath, strongEtag } from '../crypto';
 import { nativeFetch, type FetcherFn, type HttpResponseLike } from '../platform/bridge';
-import type { RemoteEntry, SourceProfile } from '../types';
+import type { RemoteEntry, SeafileRepoInfo, SourceProfile } from '../types';
 
 const MAX_DOC_BYTES = 128 * 1024 * 1024;
 
@@ -79,6 +79,50 @@ export async function fetchSeafileAuthToken(params: {
     throw new Error('Invalid Seafile token response');
   }
   return { token: data.token.trim() };
+}
+
+/**
+ * List all Seafile libraries (repos) accessible to the authenticated user.
+ */
+export async function fetchSeafileRepos(params: {
+  baseUrl: string;
+  token: string;
+  fetcher?: FetcherFn;
+  signal?: AbortSignal;
+}): Promise<SeafileRepoInfo[]> {
+  const base = rootUrl(params.baseUrl);
+  const token = params.token.trim();
+  if (!token || /[\r\n]/.test(token)) throw new Error('Invalid Seafile token');
+  const u = new URL(base.href.replace(/\/$/, '') + '/api2/repos/');
+  const fetcher = params.fetcher || nativeFetch;
+  const res = await fetcher(u.href, {
+    headers: {
+      Authorization: `Token ${token}`,
+      Accept: 'application/json',
+    },
+    signal: params.signal,
+  });
+  if (!res.ok) {
+    throw new Error(`获取 Seafile 资料库列表失败 (HTTP ${res.status})`);
+  }
+  const rows = await res.json<Array<Record<string, unknown>>>();
+  if (!Array.isArray(rows)) throw new Error('Invalid Seafile repos response');
+  const seen = new Set<string>();
+  const out: SeafileRepoInfo[] = [];
+  for (const r of rows) {
+    const id = String(r.id || '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name: String(r.name || id),
+      size: Number(r.size || 0),
+      encrypted: Boolean(r.encrypted),
+      permission: String(r.permission || 'rw'),
+      type: String(r.type || 'repo'),
+    });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
 }
 
 export interface RemoteSourceAdapter {
@@ -500,13 +544,18 @@ export class MemosSource {
   }
 }
 
-export function createRemoteAdapter(profile: SourceProfile, secret: string, fetcher?: FetcherFn): RemoteSourceAdapter {
+export function createRemoteAdapter(
+  profile: SourceProfile,
+  secret: string,
+  fetcher?: FetcherFn,
+  repoIdOverride?: string
+): RemoteSourceAdapter {
   if (profile.type === 'seafile') {
     return new SeafileSource({
       baseUrl: profile.baseUrl,
-      repoId: profile.repoId || '',
+      repoId: repoIdOverride || profile.repoId || '',
       token: secret,
-      rootPath: profile.rootPath,
+      rootPath: repoIdOverride ? '/' : profile.rootPath,
       fileOrigins: profile.fileOrigins,
       fetcher,
     });

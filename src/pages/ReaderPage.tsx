@@ -1,9 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
-  ChevronLeft,
-  ChevronRight,
+  BookmarkPlus,
   Headphones,
   List,
   MessageSquareText,
@@ -24,6 +23,7 @@ import type { ParsedBook, ReaderThemeId } from '../core/types';
 export const ReaderPage: React.FC = () => {
   const {
     openBookId,
+    directBook,
     books,
     bookmarks,
     annotations,
@@ -32,7 +32,10 @@ export const ReaderPage: React.FC = () => {
     providers,
     activeAiProviderId,
     setOpenBookId,
+    openDirectBook,
+    saveDirectBookToLibrary,
     getBookBytes,
+    updateBookMeta,
     updateProgress,
     addBookmark,
     removeBookmark,
@@ -48,28 +51,40 @@ export const ReaderPage: React.FC = () => {
   } = useAppStore();
 
   const book = useMemo(() => books.find((b) => b.id === openBookId) || null, [books, openBookId]);
+  const isDirectMode = !book && !!directBook;
+  const activeTitle = book?.title || directBook?.fileName.replace(/\.[^.]+$/, '') || '';
+  const activeFormat = book?.format || directBook?.format || 'txt';
+
   const [parsed, setParsed] = useState<ParsedBook | null>(null);
   const [loading, setLoading] = useState(true);
   const [chapterIdx, setChapterIdx] = useState(0);
-  const [showChrome, setShowChrome] = useState(true);
+  const [pageIdx, setPageIdx] = useState(0);
+  const [totalChapterPages, setTotalChapterPages] = useState(1);
+  const [pendingLastPage, setPendingLastPage] = useState(false);
+
+  const [showChrome, setShowChrome] = useState(false);
   const [drawer, setDrawer] = useState<null | 'toc' | 'theme' | 'ai' | 'search'>(null);
   const [tocTab, setTocTab] = useState<'chapters' | 'bookmarks' | 'notes'>('chapters');
 
-  // Search state
-  const [searchQuery, setSearchQuery] = useState('');
+  // Viewport dimensions for exact horizontal pagination & landscape dual-page
+  const [vpSize, setVpSize] = useState({
+    w: typeof window !== 'undefined' ? window.innerWidth : 390,
+    h: typeof window !== 'undefined' ? window.innerHeight : 844,
+  });
 
-  // AI assistant state
+  // Search / AI / Selection state
+  const [searchQuery, setSearchQuery] = useState('');
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
   const [aiReply, setAiReply] = useState<{ text: string; reasoning?: string } | null>(null);
-
-  // Selection highlight popup
   const [selectedQuote, setSelectedQuote] = useState('');
   const [noteInput, setNoteInput] = useState('');
   const [showNoteDialog, setShowNoteDialog] = useState(false);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const contentRef = useRef<HTMLDivElement | null>(null);
+  const pageViewportRef = useRef<HTMLDivElement | null>(null);
+  const paginatedContentRef = useRef<HTMLDivElement | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
 
   const activeTypography = useMemo(
     () => ({ ...typography, ...(book?.bookTypography || {}) }),
@@ -79,35 +94,67 @@ export const ReaderPage: React.FC = () => {
   const fontCss =
     FONT_OPTIONS.find((f) => f.id === activeTypography.fontFamily)?.css || FONT_OPTIONS[1].css;
 
+  const isDualPage =
+    activeTypography.readingMode === 'paginated' &&
+    activeTypography.landscapeDualPage &&
+    vpSize.w > vpSize.h &&
+    vpSize.w >= 600;
+
   const bookBookmarks = useMemo(
-    () => bookmarks.filter((b) => b.bookId === book?.id),
+    () => (book ? bookmarks.filter((b) => b.bookId === book.id) : []),
     [bookmarks, book?.id]
   );
   const bookAnnotations = useMemo(
-    () => annotations.filter((a) => a.bookId === book?.id),
+    () => (book ? annotations.filter((a) => a.bookId === book.id) : []),
     [annotations, book?.id]
   );
 
+  // Track window resize & orientation changes
   useEffect(() => {
-    if (!book) return;
+    const onResize = () => {
+      setVpSize({ w: window.innerWidth, h: window.innerHeight });
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
+
+  // Load & parse book (from sandbox library OR direct memory session)
+  useEffect(() => {
+    if (!book && !directBook) return;
     let cancelled = false;
     (async () => {
       setLoading(true);
       try {
-        const bytes = await getBookBytes(book.id);
+        const bytes = book ? await getBookBytes(book.id) : directBook?.bytes || null;
+        const fileName = book ? book.fileName : directBook!.fileName;
         if (!bytes) {
           showToast('本地未找到该书原文件，请从文件源或备份重新下载');
           setOpenBookId(null);
           return;
         }
-        const p = await parseBook(book.format, book.fileName, bytes);
+        const p = await parseBook(activeFormat, fileName, bytes);
         if (cancelled) return;
         setParsed(p);
-        const safeIdx = Math.min(
-          Math.max(0, book.progress?.chapterIndex || 0),
-          Math.max(0, p.chapters.length - 1)
-        );
+
+        // Lazily backfill metadata & cover extracted from large books on first open
+        if (book && (p.coverDataUrl || p.author || (p.title && p.title !== book.title))) {
+          const patch: Partial<Pick<typeof book, 'title' | 'author'>> = {};
+          if (p.author && !book.author) patch.author = p.author;
+          if (p.title && book.title === book.fileName.replace(/\.[^.]+$/, '')) patch.title = p.title;
+          if (Object.keys(patch).length > 0) {
+            updateBookMeta(book.id, patch);
+          }
+        }
+
+        const safeIdx = book
+          ? Math.min(Math.max(0, book.progress?.chapterIndex || 0), Math.max(0, p.chapters.length - 1))
+          : 0;
         setChapterIdx(safeIdx);
+        setPageIdx(0);
       } catch (err) {
         showToast(err instanceof Error ? err.message : '打开书籍失败');
       } finally {
@@ -117,11 +164,11 @@ export const ReaderPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [book?.id]);
+  }, [book?.id, directBook]);
 
-  // Render Mermaid diagrams in Markdown chapters
+  // Render Mermaid diagrams in Markdown
   useEffect(() => {
-    const el = contentRef.current;
+    const el = paginatedContentRef.current || scrollContainerRef.current;
     if (!el || !parsed || parsed.format !== 'md') return;
     const nodes = el.querySelectorAll('.mermaid');
     if (!nodes.length) return;
@@ -135,10 +182,70 @@ export const ReaderPage: React.FC = () => {
     } catch {
       // ignore invalid diagram syntax
     }
-  }, [parsed, chapterIdx, theme.isDark]);
+  }, [parsed, chapterIdx, theme.isDark, activeTypography.readingMode]);
 
-  // Restore scroll fraction on chapter change
+  const totalChapters = parsed?.chapters.length || 1;
+  const currentChapter = parsed?.chapters[chapterIdx];
+
+  const saveChapterProgress = useCallback(
+    (idx: number, fraction: number) => {
+      if (!book) return;
+      const clampedFrac = Math.min(1, Math.max(0, fraction));
+      const overall = (idx + clampedFrac) / Math.max(1, totalChapters);
+      updateProgress(book.id, {
+        chapterIndex: idx,
+        chapterFraction: clampedFrac,
+        percent: Math.min(1, Math.max(0, overall)),
+      });
+    },
+    [book?.id, totalChapters, updateProgress]
+  );
+
+  // Measure horizontal pagination total spreads/pages whenever chapter, typography, or orientation changes
+  useLayoutEffect(() => {
+    if (activeTypography.readingMode !== 'paginated' || !parsed || parsed.format === 'pdf') return;
+    const measure = () => {
+      const vp = pageViewportRef.current;
+      const content = paginatedContentRef.current;
+      if (!vp || !content) return;
+      const width = vp.clientWidth;
+      if (width <= 0) return;
+      const scrollW = content.scrollWidth;
+      const spreads = Math.max(1, Math.ceil((scrollW - 2) / width));
+      setTotalChapterPages(spreads);
+      if (pendingLastPage) {
+        setPageIdx(spreads - 1);
+        setPendingLastPage(false);
+      } else {
+        setPageIdx((prev) => {
+          if (book && book.progress?.chapterIndex === chapterIdx && prev === 0 && book.progress.chapterFraction > 0) {
+            return Math.min(spreads - 1, Math.floor(book.progress.chapterFraction * spreads));
+          }
+          return Math.min(prev, spreads - 1);
+        });
+      }
+    };
+    const raf = requestAnimationFrame(measure);
+    return () => cancelAnimationFrame(raf);
+  }, [
+    parsed,
+    chapterIdx,
+    activeTypography.readingMode,
+    activeTypography.fontSize,
+    activeTypography.lineHeight,
+    activeTypography.marginHorizontal,
+    activeTypography.paragraphSpacing,
+    activeTypography.fontFamily,
+    activeTypography.textIndent,
+    isDualPage,
+    vpSize.w,
+    vpSize.h,
+    pendingLastPage,
+  ]);
+
+  // Restore scroll position in scroll mode
   useEffect(() => {
+    if (activeTypography.readingMode !== 'scroll') return;
     const scroller = scrollContainerRef.current;
     if (!scroller || !book || !parsed || parsed.format === 'pdf') return;
     const frac =
@@ -147,38 +254,70 @@ export const ReaderPage: React.FC = () => {
       const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
       scroller.scrollTop = Math.round(maxScroll * frac);
     });
-  }, [chapterIdx, parsed]);
+  }, [chapterIdx, parsed, activeTypography.readingMode]);
 
-  if (!book) return null;
+  if (!book && !directBook) return null;
 
-  const currentChapter = parsed?.chapters[chapterIdx];
-  const totalChapters = parsed?.chapters.length || 1;
-
-  const saveChapterProgress = (idx: number, fraction: number) => {
-    const clampedFrac = Math.min(1, Math.max(0, fraction));
-    const overall = (idx + clampedFrac) / Math.max(1, totalChapters);
-    updateProgress(book.id, {
-      chapterIndex: idx,
-      chapterFraction: clampedFrac,
-      percent: Math.min(1, Math.max(0, overall)),
-    });
+  const closeReader = () => {
+    setOpenBookId(null);
+    openDirectBook(null);
   };
 
-  const goToChapter = (nextIdx: number) => {
+  const goToChapter = (nextIdx: number, toLastPage = false) => {
     if (!parsed) return;
     const clamped = Math.min(Math.max(0, nextIdx), parsed.chapters.length - 1);
+    setPendingLastPage(toLastPage);
     setChapterIdx(clamped);
-    saveChapterProgress(clamped, 0);
-    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    setPageIdx(0);
+    saveChapterProgress(clamped, toLastPage ? 0.99 : 0);
+    if (activeTypography.readingMode === 'scroll') {
+      scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    }
     void hapticImpact('light');
   };
 
-  const handleScroll = () => {
+  const turnPrevPage = () => {
+    if (activeTypography.readingMode === 'paginated') {
+      if (pageIdx > 0) {
+        const next = pageIdx - 1;
+        setPageIdx(next);
+        saveChapterProgress(chapterIdx, next / Math.max(1, totalChapterPages));
+        void hapticImpact('light');
+      } else if (chapterIdx > 0) {
+        goToChapter(chapterIdx - 1, true);
+      } else {
+        showToast('已经是第一页');
+      }
+      return;
+    }
     const scroller = scrollContainerRef.current;
-    if (!scroller || !parsed || parsed.format === 'pdf') return;
-    const maxScroll = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
-    const frac = scroller.scrollTop / maxScroll;
-    saveChapterProgress(chapterIdx, frac);
+    if (scroller && scroller.scrollTop > 20) {
+      scroller.scrollBy({ top: -(scroller.clientHeight * 0.85), behavior: 'smooth' });
+    } else if (chapterIdx > 0) {
+      goToChapter(chapterIdx - 1);
+    }
+  };
+
+  const turnNextPage = () => {
+    if (activeTypography.readingMode === 'paginated') {
+      if (pageIdx < totalChapterPages - 1) {
+        const next = pageIdx + 1;
+        setPageIdx(next);
+        saveChapterProgress(chapterIdx, (next + 1) / Math.max(1, totalChapterPages));
+        void hapticImpact('light');
+      } else if (chapterIdx < totalChapters - 1) {
+        goToChapter(chapterIdx + 1, false);
+      } else {
+        showToast('已读至全书末尾');
+      }
+      return;
+    }
+    const scroller = scrollContainerRef.current;
+    if (scroller && scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 20) {
+      scroller.scrollBy({ top: scroller.clientHeight * 0.85, behavior: 'smooth' });
+    } else if (chapterIdx < totalChapters - 1) {
+      goToChapter(chapterIdx + 1);
+    }
   };
 
   const handleViewportTap = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -195,39 +334,69 @@ export const ReaderPage: React.FC = () => {
     const rect = e.currentTarget.getBoundingClientRect();
     const ratio = (e.clientX - rect.left) / rect.width;
 
-    if (activeTypography.tapToTurn && ratio < 0.28) {
-      const scroller = scrollContainerRef.current;
-      if (scroller && scroller.scrollTop > 20) {
-        scroller.scrollBy({ top: -(scroller.clientHeight * 0.85), behavior: 'smooth' });
-      } else if (chapterIdx > 0) {
-        goToChapter(chapterIdx - 1);
-      }
+    if (activeTypography.tapToTurn && ratio < 0.35) {
+      if (showChrome) setShowChrome(false);
+      turnPrevPage();
       return;
     }
-    if (activeTypography.tapToTurn && ratio > 0.72) {
-      const scroller = scrollContainerRef.current;
-      if (scroller && scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 20) {
-        scroller.scrollBy({ top: scroller.clientHeight * 0.85, behavior: 'smooth' });
-      } else if (chapterIdx < totalChapters - 1) {
-        goToChapter(chapterIdx + 1);
-      }
+    if (activeTypography.tapToTurn && ratio > 0.65) {
+      if (showChrome) setShowChrome(false);
+      turnNextPage();
       return;
     }
     setShowChrome((v) => !v);
     if (drawer) setDrawer(null);
   };
 
-  const handleAddBookmark = () => {
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+      t: Date.now(),
+    };
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (activeTypography.readingMode !== 'paginated' || !touchStartRef.current) return;
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    const touch = e.changedTouches[0];
+    if (!touch) return;
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const dt = Date.now() - start.t;
+    if (dt < 600 && Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      if (dx < 0) turnNextPage();
+      else turnPrevPage();
+    }
+  };
+
+  const handleScroll = () => {
     const scroller = scrollContainerRef.current;
-    const frac = scroller
-      ? scroller.scrollTop / Math.max(1, scroller.scrollHeight - scroller.clientHeight)
-      : 0;
+    if (!scroller || !parsed || parsed.format === 'pdf') return;
+    const maxScroll = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
+    saveChapterProgress(chapterIdx, scroller.scrollTop / maxScroll);
+  };
+
+  const handleAddBookmark = () => {
+    if (!book) {
+      showToast('直读模式请先点击右上角保存到书架再添加书签');
+      return;
+    }
+    const frac =
+      activeTypography.readingMode === 'paginated'
+        ? pageIdx / Math.max(1, totalChapterPages)
+        : scrollContainerRef.current
+          ? scrollContainerRef.current.scrollTop /
+            Math.max(1, scrollContainerRef.current.scrollHeight - scrollContainerRef.current.clientHeight)
+          : 0;
     addBookmark({
       bookId: book.id,
       chapterIndex: chapterIdx,
       chapterFraction: frac,
       page: book.progress.page,
-      label: currentChapter?.title || `第 ${(book.progress.page || 1)} 页`,
+      label: currentChapter?.title || `第 ${book.progress.page || 1} 页`,
       excerpt: (currentChapter?.text || book.title).slice(0, 120),
     });
     void hapticImpact('medium');
@@ -240,15 +409,12 @@ export const ReaderPage: React.FC = () => {
       return;
     }
     const segments = splitTextIntoSpeechSegments(currentChapter.text, 380);
-    if (!segments.length) {
-      showToast('当前章节暂无可朗读文本');
-      return;
-    }
+    if (!segments.length) return;
     setAudioQueue(
       segments.map((text, idx) => ({
-        id: `${book.id}:${chapterIdx}:${idx}`,
-        bookId: book.id,
-        bookTitle: book.title,
+        id: `${book?.id || 'direct'}:${chapterIdx}:${idx}`,
+        bookId: book?.id || 'direct',
+        bookTitle: activeTitle,
         chapterIndex: chapterIdx,
         chapterTitle: currentChapter.title,
         segmentIndex: idx,
@@ -257,7 +423,7 @@ export const ReaderPage: React.FC = () => {
       0
     );
     setAudioPlaying(true);
-    setOpenBookId(null);
+    closeReader();
     setActiveTab('audio');
     showToast(`已载入《${currentChapter.title}》共 ${segments.length} 段语音`);
   };
@@ -283,7 +449,7 @@ export const ReaderPage: React.FC = () => {
       const res = await runAiAnalysis({
         profile,
         apiKey,
-        userPrompt: `书名：《${book.title}》\n章节：${currentChapter?.title || ''}\n\n正文摘录：\n${excerpt}\n\n用户问题：${question}`,
+        userPrompt: `书名：《${activeTitle}》\n章节：${currentChapter?.title || ''}\n\n正文摘录：\n${excerpt}\n\n用户问题：${question}`,
       });
       setAiReply({ text: res.text, reasoning: res.reasoning });
     } catch (err) {
@@ -311,37 +477,71 @@ export const ReaderPage: React.FC = () => {
     return hits;
   }, [searchQuery, parsed]);
 
+  const progressPercent = book
+    ? Math.round((book.progress.percent || 0) * 100)
+    : Math.round(((chapterIdx + (pageIdx + 1) / Math.max(1, totalChapterPages)) / Math.max(1, totalChapters)) * 100);
+
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col select-text"
+      className="fixed inset-0 z-50 flex flex-col overflow-hidden"
       style={{ background: theme.bg, color: theme.text }}
     >
+      {/* Minimal Status Bar (always visible when chrome is hidden) */}
+      {!showChrome && parsed && parsed.format !== 'pdf' && (
+        <div
+          className="pt-safe px-5 pb-1 flex items-center justify-between text-[11px] shrink-0 select-none"
+          style={{ color: theme.muted }}
+        >
+          <span className="truncate pr-3">{currentChapter?.title || activeTitle}</span>
+          <span className="tabular-nums shrink-0">
+            {activeTypography.readingMode === 'paginated'
+              ? `${pageIdx + 1}/${totalChapterPages} · ${progressPercent}%`
+              : `${progressPercent}%`}
+          </span>
+        </div>
+      )}
+
       {/* Top Floating Chrome */}
       {showChrome && (
         <header
-          className="fixed inset-x-0 top-0 z-30 pt-safe px-3 pb-2.5 flex items-center justify-between border-b backdrop-blur-xl transition-opacity"
+          className="fixed inset-x-0 top-0 z-30 pt-safe px-3 pb-2.5 flex items-center justify-between border-b backdrop-blur-xl"
           style={{
-            background: theme.surface + 'e6',
+            background: theme.surface + 'ec',
             borderColor: theme.border,
           }}
         >
           <button
             type="button"
-            onClick={() => setOpenBookId(null)}
+            onClick={closeReader}
             className="p-2 rounded-full active:scale-90 transition"
-            aria-label="返回书架"
+            aria-label="返回"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
           <div className="flex-1 min-w-0 px-2 text-center">
-            <div className="text-xs font-semibold truncate">{book.title}</div>
+            <div className="text-xs font-semibold truncate">
+              {activeTitle} {isDirectMode ? '（直读）' : ''}
+            </div>
             <div className="text-[10px] opacity-65 truncate">
               {parsed?.format === 'pdf'
-                ? `第 ${book.progress.page || 1} / ${book.progress.totalPages || '-'} 页`
-                : currentChapter?.title || ''}
+                ? `第 ${book?.progress.page || 1} / ${book?.progress.totalPages || '-'} 页`
+                : `${currentChapter?.title || ''} · ${pageIdx + 1}/${totalChapterPages}`}
             </div>
           </div>
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center gap-1">
+            {isDirectMode && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await saveDirectBookToLibrary();
+                  showToast('已保存到本地书架');
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-600 text-white text-[11px] font-medium"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" />
+                存书架
+              </button>
+            )}
             {parsed?.format !== 'pdf' && (
               <button
                 type="button"
@@ -352,14 +552,16 @@ export const ReaderPage: React.FC = () => {
                 <Search className="w-4 h-4" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={handleAddBookmark}
-              className="p-2 rounded-full"
-              aria-label="添加书签"
-            >
-              <Bookmark className="w-4 h-4" />
-            </button>
+            {!isDirectMode && (
+              <button
+                type="button"
+                onClick={handleAddBookmark}
+                className="p-2 rounded-full"
+                aria-label="添加书签"
+              >
+                <Bookmark className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </header>
       )}
@@ -367,31 +569,82 @@ export const ReaderPage: React.FC = () => {
       {/* Main Content Area */}
       {loading ? (
         <div className="flex-1 flex items-center justify-center text-sm opacity-65">
-          正在安全解析《{book.title}》...
+          正在解析《{activeTitle}》...
         </div>
       ) : parsed?.format === 'pdf' && parsed.pdfBytes ? (
         <PdfReaderView
           bytes={parsed.pdfBytes}
-          initialPage={book.progress.page || 1}
+          initialPage={book?.progress.page || 1}
           theme={theme}
           onPageChange={(page, total) => {
-            updateProgress(book.id, {
-              page,
-              totalPages: total,
-              percent: total > 0 ? page / total : 0,
-            });
+            if (book) {
+              updateProgress(book.id, {
+                page,
+                totalPages: total,
+                percent: total > 0 ? page / total : 0,
+              });
+            }
           }}
           onToggleChrome={() => setShowChrome((v) => !v)}
         />
+      ) : activeTypography.readingMode === 'paginated' ? (
+        /* TRUE HORIZONTAL PAGINATED MODE (NO VERTICAL DRAG, LEFT/RIGHT TAP & SWIPE, LANDSCAPE DUAL-PAGE) */
+        <div
+          ref={pageViewportRef}
+          onClick={handleViewportTap}
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+          className="relative flex-1 overflow-hidden touch-none select-text pb-safe"
+        >
+          {/* Center spine subtle divider in landscape dual-page mode */}
+          {isDualPage && (
+            <div
+              className="pointer-events-none absolute inset-y-4 left-1/2 w-px z-10 opacity-30"
+              style={{ background: theme.border }}
+            />
+          )}
+
+          <div
+            ref={paginatedContentRef}
+            className={`reader-prose h-full transition-transform duration-200 ease-out ${
+              activeTypography.textIndent ? 'indent-paragraphs' : ''
+            }`}
+            style={
+              {
+                height: '100%',
+                columnWidth: isDualPage
+                  ? `${Math.floor((vpSize.w - activeTypography.marginHorizontal * 4) / 2)}px`
+                  : `${Math.max(200, vpSize.w - activeTypography.marginHorizontal * 2)}px`,
+                columnGap: `${activeTypography.marginHorizontal * 2}px`,
+                columnFill: 'auto',
+                paddingLeft: `${activeTypography.marginHorizontal}px`,
+                paddingRight: `${activeTypography.marginHorizontal}px`,
+                paddingTop: '12px',
+                paddingBottom: '18px',
+                fontFamily: fontCss,
+                fontSize: `${activeTypography.fontSize}px`,
+                lineHeight: activeTypography.lineHeight,
+                '--reader-para-spacing': `${activeTypography.paragraphSpacing}px`,
+                transform: `translate3d(-${pageIdx * vpSize.w}px, 0, 0)`,
+              } as React.CSSProperties
+            }
+          >
+            {currentChapter?.html ? (
+              <div dangerouslySetInnerHTML={{ __html: currentChapter.html }} />
+            ) : (
+              <p>{currentChapter?.text}</p>
+            )}
+          </div>
+        </div>
       ) : (
+        /* SCROLL MODE (OPTIONAL) — NO REDUNDANT BOTTOM PREV/NEXT BUTTONS */
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
           onClick={handleViewportTap}
-          className="flex-1 overflow-y-auto pt-20 pb-28"
+          className="flex-1 overflow-y-auto pt-4 pb-16"
         >
           <article
-            ref={contentRef}
             className={`reader-prose mx-auto max-w-2xl ${activeTypography.textIndent ? 'indent-paragraphs' : ''}`}
             style={
               {
@@ -409,42 +662,6 @@ export const ReaderPage: React.FC = () => {
             ) : (
               <p>{currentChapter?.text}</p>
             )}
-
-            {/* Chapter footer navigation */}
-            <div
-              className="mt-12 pt-6 border-t flex items-center justify-between text-xs"
-              style={{ borderColor: theme.border, color: theme.muted }}
-            >
-              <button
-                type="button"
-                disabled={chapterIdx <= 0}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  goToChapter(chapterIdx - 1);
-                }}
-                className="flex items-center gap-1 px-3 py-2 rounded-xl border disabled:opacity-30"
-                style={{ borderColor: theme.border }}
-              >
-                <ChevronLeft className="w-4 h-4" />
-                上一章
-              </button>
-              <span className="tabular-nums">
-                {chapterIdx + 1} / {totalChapters}
-              </span>
-              <button
-                type="button"
-                disabled={chapterIdx >= totalChapters - 1}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  goToChapter(chapterIdx + 1);
-                }}
-                className="flex items-center gap-1 px-3 py-2 rounded-xl border disabled:opacity-30"
-                style={{ borderColor: theme.border }}
-              >
-                下一章
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
           </article>
         </div>
       )}
@@ -455,14 +672,16 @@ export const ReaderPage: React.FC = () => {
           className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3 py-2 rounded-full shadow-xl border backdrop-blur-md"
           style={{ background: theme.surface, borderColor: theme.border }}
         >
-          <button
-            type="button"
-            onClick={() => setShowNoteDialog(true)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-600"
-          >
-            <MessageSquareText className="w-3.5 h-3.5" />
-            批注
-          </button>
+          {!isDirectMode && (
+            <button
+              type="button"
+              onClick={() => setShowNoteDialog(true)}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-600"
+            >
+              <MessageSquareText className="w-3.5 h-3.5" />
+              批注
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -474,18 +693,14 @@ export const ReaderPage: React.FC = () => {
             <Sparkles className="w-3.5 h-3.5" />
             问 AI
           </button>
-          <button
-            type="button"
-            onClick={() => setSelectedQuote('')}
-            className="p-1 opacity-60"
-          >
+          <button type="button" onClick={() => setSelectedQuote('')} className="p-1 opacity-60">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* Annotation Input Modal */}
-      {showNoteDialog && (
+      {/* Annotation Modal */}
+      {showNoteDialog && book && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-4">
           <div
             className="w-full max-w-md rounded-3xl p-5 space-y-3 shadow-2xl"
@@ -516,7 +731,7 @@ export const ReaderPage: React.FC = () => {
                   addAnnotation({
                     bookId: book.id,
                     chapterIndex: chapterIdx,
-                    chapterFraction: book.progress.chapterFraction || 0,
+                    chapterFraction: pageIdx / Math.max(1, totalChapterPages),
                     quote: selectedQuote,
                     note: noteInput.trim(),
                     color: 'amber',
@@ -535,20 +750,18 @@ export const ReaderPage: React.FC = () => {
         </div>
       )}
 
-      {/* Bottom Floating Toolbar */}
+      {/* Bottom Floating Chrome */}
       {showChrome && (
         <footer
           className="fixed inset-x-0 bottom-0 z-30 pb-safe pt-2 px-4 border-t backdrop-blur-xl"
           style={{
-            background: theme.surface + 'ec',
+            background: theme.surface + 'f0',
             borderColor: theme.border,
           }}
         >
           {parsed?.format !== 'pdf' && totalChapters > 1 && (
             <div className="flex items-center gap-3 mb-2">
-              <span className="text-[10px] tabular-nums opacity-65 w-10">
-                {Math.round((book.progress.percent || 0) * 100)}%
-              </span>
+              <span className="text-[10px] tabular-nums opacity-65 w-9">{progressPercent}%</span>
               <input
                 type="range"
                 min={0}
@@ -606,7 +819,7 @@ export const ReaderPage: React.FC = () => {
           style={{ background: theme.surface, borderColor: theme.border }}
         >
           <div className="flex items-center justify-between px-5 py-3.5 border-b" style={{ borderColor: theme.border }}>
-            <div className="flex items-center gap-3 text-xs font-semibold">
+            <div className="flex items-center gap-2 text-xs font-semibold">
               {(['chapters', 'bookmarks', 'notes'] as const).map((tab) => (
                 <button
                   key={tab}
@@ -646,10 +859,9 @@ export const ReaderPage: React.FC = () => {
                   <span className="truncate">{ch.title}</span>
                 </button>
               ))}
-
             {tocTab === 'bookmarks' &&
               (bookBookmarks.length === 0 ? (
-                <p className="text-center text-xs opacity-60 py-8">暂无书签，点击右上角书签图标即可添加</p>
+                <p className="text-center text-xs opacity-60 py-8">暂无书签</p>
               ) : (
                 bookBookmarks.map((bm) => (
                   <div
@@ -671,17 +883,16 @@ export const ReaderPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => removeBookmark(bm.id)}
-                      className="text-xs opacity-50 hover:text-red-500 p-1"
+                      className="opacity-50 hover:text-red-500 p-1"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 ))
               ))}
-
             {tocTab === 'notes' &&
               (bookAnnotations.length === 0 ? (
-                <p className="text-center text-xs opacity-60 py-8">长按选中正文文字即可添加批注</p>
+                <p className="text-center text-xs opacity-60 py-8">长按选中文字即可添加批注</p>
               ) : (
                 bookAnnotations.map((an) => (
                   <div
@@ -718,14 +929,40 @@ export const ReaderPage: React.FC = () => {
       {/* Typography & Theme Drawer */}
       {drawer === 'theme' && (
         <div
-          className="fixed inset-x-0 bottom-0 z-40 rounded-t-3xl border-t shadow-2xl p-5 pb-safe space-y-5 max-h-[75vh] overflow-y-auto"
+          className="fixed inset-x-0 bottom-0 z-40 rounded-t-3xl border-t shadow-2xl p-5 pb-safe space-y-4 max-h-[78vh] overflow-y-auto"
           style={{ background: theme.surface, borderColor: theme.border }}
         >
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold">排版与阅读主题</h3>
+            <h3 className="text-sm font-bold">排版与阅读设置</h3>
             <button type="button" onClick={() => setDrawer(null)} className="p-1 opacity-70">
               <X className="w-4 h-4" />
             </button>
+          </div>
+
+          {/* Reading Mode Switch */}
+          <div className="grid grid-cols-2 gap-2">
+            {(
+              [
+                { id: 'paginated', label: '水平分页（点左右翻页）' },
+                { id: 'scroll', label: '上下滚动阅读' },
+              ] as const
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => updateTypography({ readingMode: m.id })}
+                className={`py-2 px-3 rounded-xl border text-xs font-semibold ${
+                  activeTypography.readingMode === m.id
+                    ? 'border-amber-500 bg-amber-500/15 text-amber-600'
+                    : ''
+                }`}
+                style={{
+                  borderColor: activeTypography.readingMode === m.id ? undefined : theme.border,
+                }}
+              >
+                {m.label}
+              </button>
+            ))}
           </div>
 
           {/* 6 Theme Swatches */}
@@ -752,9 +989,9 @@ export const ReaderPage: React.FC = () => {
             })}
           </div>
 
-          {/* Font Size & Line Height */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between text-xs">
+          {/* Size / Line Height / Margin */}
+          <div className="space-y-2.5 text-xs">
+            <div className="flex items-center justify-between">
               <span>字号 ({activeTypography.fontSize}px)</span>
               <div className="flex items-center gap-2">
                 <button
@@ -780,7 +1017,7 @@ export const ReaderPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex items-center justify-between">
               <span>行距 ({activeTypography.lineHeight.toFixed(2)})</span>
               <input
                 type="range"
@@ -793,7 +1030,7 @@ export const ReaderPage: React.FC = () => {
               />
             </div>
 
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex items-center justify-between">
               <span>左右边距 ({activeTypography.marginHorizontal}px)</span>
               <input
                 type="range"
@@ -827,7 +1064,16 @@ export const ReaderPage: React.FC = () => {
           </div>
 
           {/* Toggles */}
-          <div className="flex items-center justify-between text-xs pt-1">
+          <div className="grid grid-cols-2 gap-2 text-xs pt-1">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={activeTypography.landscapeDualPage}
+                onChange={(e) => updateTypography({ landscapeDualPage: e.target.checked })}
+                className="accent-amber-600"
+              />
+              横屏双屏显示
+            </label>
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"
@@ -848,7 +1094,7 @@ export const ReaderPage: React.FC = () => {
             </label>
           </div>
 
-          {/* 5 Presets */}
+          {/* Presets */}
           <div className="space-y-1.5">
             <div className="text-[11px] opacity-65">快捷排版预设</div>
             <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -928,11 +1174,7 @@ export const ReaderPage: React.FC = () => {
           </div>
           <div className="p-4 space-y-3 overflow-y-auto flex-1">
             <div className="flex flex-wrap gap-2">
-              {[
-                '总结本章核心要点',
-                '提炼关键人物与概念',
-                '用通俗语言解释难点',
-              ].map((q) => (
+              {['总结本章核心要点', '提炼关键人物与概念', '用通俗语言解释难点'].map((q) => (
                 <button
                   key={q}
                   type="button"

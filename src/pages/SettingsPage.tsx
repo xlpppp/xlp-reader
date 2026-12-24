@@ -1,21 +1,25 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Cloud,
   Cpu,
+  Database,
   DownloadCloud,
   Globe,
+  HardDrive,
   HardDriveUpload,
   KeyRound,
   Plus,
   RefreshCw,
+  ScanFace,
   Trash2,
   Volume2,
 } from 'lucide-react';
 import { useAppStore } from '../stores/app-store';
-import { createId } from '../core/crypto';
+import { createId, formatBytes } from '../core/crypto';
 import {
   createRemoteAdapter,
   fetchSeafileAuthToken,
+  fetchSeafileRepos,
   MemosSource,
 } from '../core/sources/remote-sources';
 import {
@@ -32,10 +36,20 @@ import {
   RECOMMENDED_MODELS,
   synthesizeSpeech,
 } from '../core/ai-tts/providers';
-import { readBinaryFile, writeBinaryFile } from '../core/platform/bridge';
+import {
+  authenticateBiometric,
+  clearCacheBucket,
+  getCacheStats,
+  readBinaryFile,
+  writeBinaryFile,
+} from '../core/platform/bridge';
+import { APP_SKINS } from '../i18n/themes';
 import type {
+  AppSkinId,
+  CacheStats,
   ProviderProfile,
   RemoteSourceType,
+  SeafileRepoInfo,
   SourceProfile,
   SyncConflictItem,
 } from '../core/types';
@@ -45,6 +59,8 @@ export const SettingsPage: React.FC = () => {
     deviceId,
     locale,
     appTheme,
+    appSkin,
+    securityConfig,
     books,
     bookmarks,
     annotations,
@@ -59,6 +75,9 @@ export const SettingsPage: React.FC = () => {
     backupConfig,
     setLocale,
     setAppTheme,
+    setAppSkin,
+    updateSecurityConfig,
+    setLocked,
     saveSource,
     deleteSource,
     getSourceSecret,
@@ -86,7 +105,36 @@ export const SettingsPage: React.FC = () => {
   const [srcUser, setSrcUser] = useState('');
   const [srcSecret, setSrcSecret] = useState('');
   const [seafilePassword, setSeafilePassword] = useState('');
+  const [seafileRepoOptions, setSeafileRepoOptions] = useState<SeafileRepoInfo[]>([]);
   const [testingSrc, setTestingSrc] = useState(false);
+
+  // Cache stats
+  const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
+
+  const refreshCacheStats = async () => {
+    const s = await getCacheStats();
+    setCacheStats(s);
+  };
+
+  useEffect(() => {
+    if (section === 'general') {
+      void refreshCacheStats();
+    }
+  }, [section]);
+
+  const handleLoadSeafileRepos = async () => {
+    if (!srcUrl.trim() || !srcSecret.trim()) {
+      showToast('请先填写 Seafile 地址并换取/填入 Token');
+      return;
+    }
+    try {
+      const repos = await fetchSeafileRepos({ baseUrl: srcUrl.trim(), token: srcSecret.trim() });
+      setSeafileRepoOptions(repos);
+      showToast(`已读取到 ${repos.length} 个资料库`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '读取资料库失败');
+    }
+  };
 
   // New Provider form
   const [provPurpose, setProvPurpose] = useState<'ai' | 'tts'>('ai');
@@ -247,6 +295,7 @@ export const SettingsPage: React.FC = () => {
       const localEntries = projectPortableEntries(
         { deviceId, books, bookmarks, annotations, presets },
         {
+          shelf: syncConfig.syncShelf,
           progress: syncConfig.syncProgress,
           bookmarks: syncConfig.syncBookmarks,
           annotations: syncConfig.syncAnnotations,
@@ -377,10 +426,10 @@ export const SettingsPage: React.FC = () => {
   };
 
   return (
-    <div className="flex flex-col h-full bg-[#f6f5f0] dark:bg-[#111214] text-[#1c1b18] dark:text-[#eceae4]">
+    <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs text-neutral-500">v1.0.0 · 兼容桌面扩展 S215 协议</p>
+        <p className="text-xs opacity-60">v1.1.0 · 兼容桌面扩展 S215 协议</p>
       </header>
 
       {/* Section Tabs */}
@@ -414,10 +463,10 @@ export const SettingsPage: React.FC = () => {
       </div>
 
       <main className="flex-1 overflow-y-auto px-5 pb-28 space-y-4">
-        {/* General */}
+        {/* General: Appearance, Skins, Biometric Lock & Cache */}
         {section === 'general' && (
           <div className="space-y-4">
-            <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
+            <section className="rounded-2xl app-card border p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-sm font-medium">界面语言</span>
                 <div className="flex gap-1.5">
@@ -452,12 +501,144 @@ export const SettingsPage: React.FC = () => {
                   ))}
                 </div>
               </div>
+              <div className="pt-2 border-t border-black/5 dark:border-white/10 space-y-2">
+                <div className="text-xs font-medium opacity-75">界面风格主题（6 套配色）</div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(Object.keys(APP_SKINS) as AppSkinId[]).map((id) => {
+                    const spec = APP_SKINS[id];
+                    const active = appSkin === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setAppSkin(id)}
+                        className={`flex items-center gap-2 p-2 rounded-xl border text-xs transition ${
+                          active
+                            ? 'border-amber-500 ring-2 ring-amber-500/25 font-semibold'
+                            : 'border-black/10 dark:border-white/10'
+                        }`}
+                      >
+                        <span
+                          className="w-5 h-5 rounded-full border border-black/15 shrink-0"
+                          style={{ background: spec.swatch }}
+                        />
+                        <span className="truncate">{spec.nameZh}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </section>
 
-            <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 text-xs text-neutral-500 space-y-1.5">
-              <div className="font-semibold text-neutral-800 dark:text-neutral-200">设备标识与安全</div>
-              <div>设备 ID：<span className="font-mono">{deviceId}</span></div>
-              <div>书库与原书文件持久化于 App 沙盒文件系统（不受 iOS Web 缓存清理影响），所有 Token/API Key 存于原生安全凭据存储。</div>
+            {/* Biometric Lock (Face ID / Android Biometric) */}
+            <section className="rounded-2xl app-card border p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <ScanFace className="w-4 h-4 text-amber-600" />
+                  <div>
+                    <div className="text-sm font-semibold">面容 / 指纹应用锁</div>
+                    <div className="text-[11px] opacity-60">
+                      支持 iOS Face ID / Touch ID 与 Android 生物识别
+                    </div>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={securityConfig.biometricLockEnabled}
+                  onChange={async (e) => {
+                    const enable = e.target.checked;
+                    if (enable) {
+                      const auth = await authenticateBiometric('验证身份以开启应用生物识别锁');
+                      if (!auth.success) {
+                        showToast(auth.error || '身份验证未通过，未开启锁定');
+                        return;
+                      }
+                    }
+                    updateSecurityConfig({ biometricLockEnabled: enable });
+                    showToast(enable ? '已开启面容 / 指纹锁定' : '已关闭应用锁定');
+                  }}
+                  className="w-5 h-5 accent-amber-600"
+                />
+              </div>
+              {securityConfig.biometricLockEnabled && (
+                <div className="flex items-center justify-between pt-2 border-t border-black/5 dark:border-white/10 text-xs">
+                  <span>立即测试锁屏</span>
+                  <button
+                    type="button"
+                    onClick={() => setLocked(true)}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-medium"
+                  >
+                    立即锁定
+                  </button>
+                </div>
+              )}
+            </section>
+
+            {/* Local Cache & Cleanup */}
+            <section className="rounded-2xl app-card border p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-amber-600" />
+                  <span className="text-sm font-semibold">本地缓存管理</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refreshCacheStats()}
+                  className="text-xs text-amber-600 font-medium"
+                >
+                  刷新统计
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                <div className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5">
+                  <div className="opacity-60 text-[10px]">听书音频缓存</div>
+                  <div className="font-bold mt-0.5">{formatBytes(cacheStats?.audioBytes || 0)}</div>
+                  <div className="text-[10px] opacity-50">{cacheStats?.audioCount || 0} 项</div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5">
+                  <div className="opacity-60 text-[10px]">临时缓存</div>
+                  <div className="font-bold mt-0.5">{formatBytes(cacheStats?.tempBytes || 0)}</div>
+                  <div className="text-[10px] opacity-50">{cacheStats?.tempCount || 0} 项</div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5">
+                  <div className="opacity-60 text-[10px]">本地原书</div>
+                  <div className="font-bold mt-0.5">{formatBytes(cacheStats?.booksBytes || 0)}</div>
+                  <div className="text-[10px] opacity-50">{cacheStats?.booksCount || 0} 本</div>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await clearCacheBucket('audio');
+                    await clearCacheBucket('temp');
+                    await refreshCacheStats();
+                    showToast('已清理听书音频与临时缓存');
+                  }}
+                  className="py-2 rounded-xl bg-black/5 dark:bg-white/10 text-xs font-medium"
+                >
+                  清理音频与临时缓存
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!window.confirm('确认清理所有本地原书缓存？（书架记录、封面与阅读进度会保留，可从云端重新下载）')) {
+                      return;
+                    }
+                    await clearCacheBucket('books');
+                    await refreshCacheStats();
+                    showToast('已清理本地原书缓存');
+                  }}
+                  className="py-2 rounded-xl bg-rose-500/10 text-rose-600 text-xs font-medium"
+                >
+                  清理原书缓存
+                </button>
+              </div>
+            </section>
+
+            <section className="rounded-2xl app-card border p-4 text-xs opacity-70 space-y-1">
+              <div className="font-semibold">设备标识</div>
+              <div className="font-mono">{deviceId}</div>
             </section>
           </div>
         )}
@@ -499,13 +680,6 @@ export const SettingsPage: React.FC = () => {
               />
               {srcType === 'seafile' && (
                 <>
-                  <input
-                    type="text"
-                    value={srcRepoId}
-                    onChange={(e) => setSrcRepoId(e.target.value)}
-                    placeholder="Seafile 资料库 Repo ID (UUID)"
-                    className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
-                  />
                   <div className="grid grid-cols-2 gap-2">
                     <input
                       type="text"
@@ -522,13 +696,49 @@ export const SettingsPage: React.FC = () => {
                       className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
                     />
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleExchangeSeafileToken()}
-                    className="w-full py-2 rounded-xl bg-sky-600/15 text-sky-700 dark:text-sky-300 text-xs font-semibold"
-                  >
-                    使用账号密码一次性换取 Token
-                  </button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleExchangeSeafileToken()}
+                      className="py-2 rounded-xl bg-sky-600/15 text-sky-700 dark:text-sky-300 text-xs font-semibold"
+                    >
+                      账密换取 Token
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadSeafileRepos()}
+                      className="py-2 rounded-xl bg-amber-600/15 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-center justify-center gap-1"
+                    >
+                      <Database className="w-3.5 h-3.5" />
+                      列出全部资料库
+                    </button>
+                  </div>
+                  {seafileRepoOptions.length > 0 && (
+                    <select
+                      value={srcRepoId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setSrcRepoId(id);
+                        const found = seafileRepoOptions.find((r) => r.id === id);
+                        if (found && !srcName.trim()) setSrcName(`Seafile · ${found.name}`);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl bg-amber-500/10 text-xs outline-none"
+                    >
+                      <option value="">不限定（在文件源页自由浏览全部资料库）</option>
+                      {seafileRepoOptions.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} ({formatBytes(r.size)})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <input
+                    type="text"
+                    value={srcRepoId}
+                    onChange={(e) => setSrcRepoId(e.target.value)}
+                    placeholder="指定 Repo ID（留空则可在文件源页列出全部资料库）"
+                    className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  />
                 </>
               )}
               {srcType === 'webdav' && (
@@ -853,6 +1063,7 @@ export const SettingsPage: React.FC = () => {
               <div className="grid grid-cols-2 gap-2 text-xs">
                 {(
                   [
+                    ['syncShelf', '本地书架（含封面与状态）'],
                     ['syncProgress', '阅读进度'],
                     ['syncBookmarks', '书签'],
                     ['syncAnnotations', '批注笔记'],
