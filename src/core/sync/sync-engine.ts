@@ -689,15 +689,55 @@ export function normalizeBackupSnapshot(raw: unknown): FullBackupSnapshot {
     }));
 
   // 4. Cleaning Rules, Subscriptions, TTS Pronunciation & Vocabulary
-  const cleaningConfig =
-    (obj.cleaningConfig as ContentCleaningConfig | undefined) ||
-    safeJsonParse<ContentCleaningConfig | undefined>(ls['xlp-next:content-cleaning-v1'], undefined);
-  const ttsPronunciationRules =
-    (Array.isArray(obj.ttsPronunciationRules)
-      ? (obj.ttsPronunciationRules as TtsPronunciationRule[])
-      : undefined) ||
-    safeJsonParse<TtsPronunciationRule[]>(ls['xlp-next:tts-pronunciation-v1'], []);
-  const vocabulary = safeJsonParse<VocabularyItem[]>(ls['xlp-next:vocabulary-v1'], []);
+  const topCleaning = obj.cleaningConfig as ContentCleaningConfig | undefined;
+  const lsCleaning = safeJsonParse<ContentCleaningConfig | undefined>(
+    ls['xlp-next:content-cleaning-v1'],
+    undefined
+  );
+  const pickCleaning = (() => {
+    const topCount = (topCleaning?.rules?.length || 0) + (topCleaning?.subscriptions?.length || 0);
+    const lsCount = (lsCleaning?.rules?.length || 0) + (lsCleaning?.subscriptions?.length || 0);
+    const chosen = lsCount > topCount ? lsCleaning : topCleaning || lsCleaning;
+    if (!chosen || typeof chosen !== 'object') return undefined;
+    return {
+      enabled: Boolean(chosen.enabled),
+      collapseBlankLines: chosen.collapseBlankLines !== false,
+      scriptConversion:
+        chosen.scriptConversion === 't2s' || chosen.scriptConversion === 's2t'
+          ? chosen.scriptConversion
+          : ('none' as const),
+      rules: Array.isArray(chosen.rules)
+        ? chosen.rules
+            .filter((r) => r && typeof r === 'object' && typeof r.pattern === 'string')
+            .map((r, idx) => ({
+              id: String(r.id || `rule_${idx}`),
+              name: String(r.name || r.pattern.slice(0, 24) || `规则 ${idx + 1}`),
+              enabled: r.enabled !== false,
+              mode: r.mode === 'text' ? ('text' as const) : ('regex' as const),
+              pattern: String(r.pattern),
+              flags: typeof r.flags === 'string' ? r.flags : 'gm',
+              replacement: String(r.replacement || ''),
+              scope: r.scope === 'book' ? ('book' as const) : ('global' as const),
+              ...(r.bookId ? { bookId: String(r.bookId) } : {}),
+              ...(r.bookScope ? { bookScope: String(r.bookScope) } : {}),
+              ...(r.excludeScope ? { excludeScope: String(r.excludeScope) } : {}),
+              ...(r.group ? { group: String(r.group) } : {}),
+              ...(r.subscriptionId ? { subscriptionId: String(r.subscriptionId) } : {}),
+              ...(r.builtin ? { builtin: true } : {}),
+            }))
+        : [],
+      subscriptions: Array.isArray(chosen.subscriptions) ? chosen.subscriptions : [],
+    };
+  })();
+  const cleaningConfig = pickCleaning;
+  const topPron = Array.isArray(obj.ttsPronunciationRules)
+    ? (obj.ttsPronunciationRules as TtsPronunciationRule[])
+    : [];
+  const lsPron = safeJsonParse<TtsPronunciationRule[]>(ls['xlp-next:tts-pronunciation-v1'], []);
+  const ttsPronunciationRules = lsPron.length > topPron.length ? lsPron : topPron;
+  const vocabulary = Array.isArray(obj.vocabulary)
+    ? (obj.vocabulary as VocabularyItem[])
+    : safeJsonParse<VocabularyItem[]>(ls['xlp-next:vocabulary-v1'], []);
 
   // 5. Books, Progress, Favorites, Classifications
   const favSet = new Set<string>(
@@ -840,7 +880,7 @@ export async function runFullBackup(params: {
       const targetName = `${font.id}.bin`;
       if (existingFonts.has(targetName)) continue;
       const fbytes = await params.readFontBytes(font.id);
-      if (fbytes && fbytes.byteLength > 0 && fbytes.byteLength <= 32 * 1024 * 1024) {
+      if (fbytes && fbytes.byteLength > 0 && fbytes.byteLength <= 128 * 1024 * 1024) {
         await params.adapter.writeImmutable(`${fontsDir}/${targetName}`, fbytes, {
           signal: params.signal,
         });
@@ -1039,7 +1079,7 @@ export async function restoreFullBackup(params: {
       try {
         const bytes = await params.adapter.read(`${fontsDir}/${font.id}.bin`, {
           signal: params.signal,
-          limit: 32 * 1024 * 1024,
+          limit: 128 * 1024 * 1024,
         });
         if (bytes.byteLength > 0) {
           await params.writeFontBytes(font, bytes);

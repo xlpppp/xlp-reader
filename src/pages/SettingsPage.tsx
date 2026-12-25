@@ -658,7 +658,7 @@ export const SettingsPage: React.FC = () => {
       });
       await applyRestoredSnapshot(snapshot, mode, selection);
       showToast(
-        `还原完成！书籍 ${selection.books ? snapshot.books?.length || 0 : 0}（下载 ${downloadedBooks}）、字体 ${downloadedFonts}、源 ${selection.sources ? snapshot.sources?.length || 0 : 0}、AI/语音 ${selection.providers ? snapshot.providers?.length || 0 : 0}`
+        `还原完成！书籍 ${selection.books ? snapshot.books?.length || 0 : 0}（下载 ${downloadedBooks}）、字体 ${downloadedFonts}、净化规则 ${selection.rules ? snapshot.cleaningConfig?.rules?.length || 0 : 0}、源 ${selection.sources ? snapshot.sources?.length || 0 : 0}、AI/语音 ${selection.providers ? snapshot.providers?.length || 0 : 0}`
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : '恢复备份失败');
@@ -2353,7 +2353,7 @@ export const SettingsPage: React.FC = () => {
               undefined,
               src.type === 'seafile' ? rid || src.repoId : undefined
             );
-            const bytes = await adapter.read(entry.path, { limit: 32 * 1024 * 1024 });
+            const bytes = await adapter.read(entry.path, { limit: 128 * 1024 * 1024 });
             const rec = await addCustomFont(entry.name, bytes);
             showToast(`已从云端提取并导入字体「${rec.name}」`);
             setPickerState(null);

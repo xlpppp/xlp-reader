@@ -892,6 +892,46 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             vocabulary: sel.rules ? snapshot.vocabulary : [],
           }
         );
+        const mergeCleaning = (
+          localCfg: ContentCleaningConfig,
+          remoteCfg?: ContentCleaningConfig
+        ): ContentCleaningConfig => {
+          if (!remoteCfg) return localCfg;
+          const ruleMap = new Map<string, CleaningRule>();
+          for (const r of localCfg.rules || []) ruleMap.set(r.id || `${r.pattern}::${r.replacement}`, r);
+          for (const r of remoteCfg.rules || []) {
+            const key = r.id || `${r.pattern}::${r.replacement}`;
+            if (!ruleMap.has(key)) ruleMap.set(key, r);
+          }
+          const subMap = new Map<string, RuleSubscription>();
+          for (const sub of localCfg.subscriptions || []) subMap.set(sub.id || sub.url, sub);
+          for (const sub of remoteCfg.subscriptions || []) {
+            const key = sub.id || sub.url;
+            if (!subMap.has(key)) subMap.set(key, sub);
+          }
+          return {
+            enabled: Boolean(localCfg.enabled || remoteCfg.enabled),
+            collapseBlankLines: remoteCfg.collapseBlankLines ?? localCfg.collapseBlankLines,
+            scriptConversion:
+              remoteCfg.scriptConversion && remoteCfg.scriptConversion !== 'none'
+                ? remoteCfg.scriptConversion
+                : localCfg.scriptConversion,
+            rules: Array.from(ruleMap.values()).slice(0, 1000),
+            subscriptions: Array.from(subMap.values()).slice(0, 50),
+          };
+        };
+        const mergePron = (
+          localPron: TtsPronunciationRule[],
+          remotePron?: TtsPronunciationRule[]
+        ): TtsPronunciationRule[] => {
+          if (!remotePron?.length) return localPron;
+          const map = new Map<string, TtsPronunciationRule>();
+          for (const p of localPron) map.set(p.pattern, p);
+          for (const p of remotePron) {
+            if (!map.has(p.pattern)) map.set(p.pattern, p);
+          }
+          return Array.from(map.values());
+        };
         return {
           books: sel.books ? merged.books : s.books,
           bookmarks: sel.notes ? merged.bookmarks : s.bookmarks,
@@ -900,12 +940,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           sources: sel.sources ? merged.sources : s.sources,
           providers: sel.providers ? merged.providers : s.providers,
           vocabulary: sel.rules ? merged.vocabulary : s.vocabulary,
-          cleaningConfig:
-            sel.rules && snapshot.cleaningConfig ? snapshot.cleaningConfig : s.cleaningConfig,
-          ttsPronunciationRules:
-            sel.rules && snapshot.ttsPronunciationRules?.length
-              ? snapshot.ttsPronunciationRules
-              : s.ttsPronunciationRules,
+          cleaningConfig: sel.rules
+            ? mergeCleaning(s.cleaningConfig, snapshot.cleaningConfig)
+            : s.cleaningConfig,
+          ttsPronunciationRules: sel.rules
+            ? mergePron(s.ttsPronunciationRules, snapshot.ttsPronunciationRules)
+            : s.ttsPronunciationRules,
           readingStats: sel.books && snapshot.readingStats ? snapshot.readingStats : s.readingStats,
         };
       }
