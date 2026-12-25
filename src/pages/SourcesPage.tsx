@@ -21,6 +21,7 @@ import {
   MemosSource,
   type MemoNote,
 } from '../core/sources/remote-sources';
+import { OpdsSource, type OpdsFeed } from '../core/sources/opds-source';
 import { detectBookFormat, encodeUtf8, formatBytes } from '../core/crypto';
 import { hapticImpact } from '../core/platform/bridge';
 import type { RemoteEntry, SeafileRepoInfo } from '../core/types';
@@ -46,6 +47,8 @@ export const SourcesPage: React.FC = () => {
   const [currentPath, setCurrentPath] = useState('/');
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [memos, setMemos] = useState<MemoNote[]>([]);
+  const [opdsFeed, setOpdsFeed] = useState<OpdsFeed | null>(null);
+  const [opdsHistory, setOpdsHistory] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
@@ -85,6 +88,18 @@ export const SourcesPage: React.FC = () => {
         const list = await memosClient.list();
         setMemos(list);
         setEntries([]);
+        setOpdsFeed(null);
+        setShowRepoPicker(false);
+      } else if (activeSource.type === 'opds') {
+        const opds = new OpdsSource({
+          baseUrl: activeSource.baseUrl,
+          username: activeSource.username,
+          password: secret,
+        });
+        const feed = await opds.fetchFeed(path !== '/' ? path : undefined);
+        setOpdsFeed(feed);
+        setEntries([]);
+        setMemos([]);
         setShowRepoPicker(false);
       } else if (activeSource.type === 'seafile') {
         const targetRepo = repoOverride ?? activeRepoId ?? activeSource.repoId ?? '';
@@ -342,7 +357,7 @@ export const SourcesPage: React.FC = () => {
             )}
 
             {/* Directory Browser */}
-            {activeSource && activeSource.type !== 'memos' && !showRepoPicker && (
+            {activeSource && activeSource.type !== 'memos' && activeSource.type !== 'opds' && !showRepoPicker && (
               <>
                 <div className="flex items-center gap-2 app-card p-2.5 rounded-2xl border">
                   <button
@@ -493,6 +508,109 @@ export const SourcesPage: React.FC = () => {
                   )}
                 </div>
               </>
+            )}
+
+            {/* OPDS Catalog Source View (C2) */}
+            {activeSource && activeSource.type === 'opds' && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2 app-card p-2.5 rounded-2xl border">
+                  <button
+                    type="button"
+                    disabled={opdsHistory.length === 0}
+                    onClick={() => {
+                      const prev = [...opdsHistory];
+                      const backUrl = prev.pop();
+                      setOpdsHistory(prev);
+                      void loadDirectory(backUrl || '/');
+                    }}
+                    className="p-2 rounded-xl hover:bg-black/5 disabled:opacity-30"
+                  >
+                    <ArrowUp className="w-4 h-4" />
+                  </button>
+                  <div className="flex-1 min-w-0 text-xs font-semibold truncate">
+                    {opdsFeed?.title || activeSource.name}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadDirectory(opdsFeed?.url || '/')}
+                    className="p-2 rounded-xl hover:bg-black/5"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+
+                {opdsFeed?.entries.map((entry) => (
+                  <div key={entry.id} className="p-3.5 rounded-2xl app-card border space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold truncate">{entry.title}</div>
+                        {entry.author && <div className="text-[11px] opacity-65">{entry.author}</div>}
+                      </div>
+                      {entry.navigationUrl && entry.downloads.length === 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (opdsFeed?.url) setOpdsHistory((h) => [...h, opdsFeed.url]);
+                            void loadDirectory(entry.navigationUrl!);
+                          }}
+                          className="px-3 py-1 rounded-xl bg-amber-500/15 text-amber-600 text-xs font-semibold shrink-0"
+                        >
+                          进入目录
+                        </button>
+                      )}
+                    </div>
+                    {entry.summary && <p className="text-xs opacity-65 line-clamp-2">{entry.summary}</p>}
+                    {entry.downloads.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {entry.downloads.map((dl) => (
+                          <button
+                            key={dl.href}
+                            type="button"
+                            disabled={downloadingPath === dl.href}
+                            onClick={async () => {
+                              setDownloadingPath(dl.href);
+                              try {
+                                const secret = await getSourceSecret(activeSource.id);
+                                const opds = new OpdsSource({
+                                  baseUrl: activeSource.baseUrl,
+                                  username: activeSource.username,
+                                  password: secret,
+                                });
+                                const bytes = await opds.downloadBook(dl.href);
+                                const safeName = `${entry.title.replace(/[\\/:*?"<>|]/g, '_')}.${dl.format}`;
+                                const rec = await importBookBytes(safeName, bytes);
+                                setOpenBookId(rec.id);
+                                showToast(`已下载并导入「${entry.title}」`);
+                              } catch (err) {
+                                showToast(err instanceof Error ? err.message : 'OPDS 下载失败');
+                              } finally {
+                                setDownloadingPath(null);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold flex items-center gap-1"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            {downloadingPath === dl.href ? '下载中...' : `下载 ${dl.format.toUpperCase()}`}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+
+                {opdsFeed?.nextPageUrl && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (opdsFeed.url) setOpdsHistory((h) => [...h, opdsFeed.url]);
+                      void loadDirectory(opdsFeed.nextPageUrl!);
+                    }}
+                    className="w-full py-2.5 rounded-xl app-card border text-xs font-semibold"
+                  >
+                    加载下一页
+                  </button>
+                )}
+              </div>
             )}
 
             {/* Memos Source View */}

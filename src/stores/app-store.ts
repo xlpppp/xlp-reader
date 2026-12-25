@@ -11,6 +11,8 @@ import {
   writeSecret,
 } from '../core/platform/bridge';
 import { parseBook } from '../core/engines/book-parser';
+import { DEFAULT_CLEANING_CONFIG } from '../core/engines/content-cleaner';
+import { mergeRestoredSnapshot } from '../core/sync/sync-engine';
 import { DEFAULT_PRESETS, DEFAULT_TYPOGRAPHY } from '../i18n/themes';
 import type {
   AnnotationRecord,
@@ -21,15 +23,21 @@ import type {
   BookmarkRecord,
   BookRecord,
   BookSourceRef,
+  CleaningRule,
+  ContentCleaningConfig,
+  CustomFontRecord,
   DirectBookSession,
   Locale,
   ProviderProfile,
   ReadingProgress,
+  ReadingStatsState,
   SecurityConfig,
   SourceProfile,
   SyncConfig,
+  TtsPronunciationRule,
   TypographyPreset,
   TypographySettings,
+  VocabularyItem,
 } from '../core/types';
 
 const STATE_KEY = 'xlp-reader-mobile-state-v1';
@@ -53,12 +61,20 @@ interface PersistedData {
   syncClock: Record<string, number>;
   syncBaseline: Record<string, unknown>;
   backupConfig: BackupConfig;
+  cleaningConfig: ContentCleaningConfig;
+  ttsPronunciationRules: TtsPronunciationRule[];
+  vocabulary: VocabularyItem[];
+  readingStats: ReadingStatsState;
+  customFonts: CustomFontRecord[];
 }
 
 const DEFAULT_BACKUP_CONFIG: BackupConfig = {
+  sourceMode: 'reuse',
+  sourceId: '',
   type: 'seafile',
   baseUrl: '',
   repoId: '',
+  repoName: '',
   rootPath: '/',
   username: '',
   backupDir: '/xlp-reader-backup',
@@ -70,6 +86,8 @@ const DEFAULT_BACKUP_CONFIG: BackupConfig = {
 
 const DEFAULT_SYNC_CONFIG: SyncConfig = {
   sourceId: '',
+  repoId: '',
+  repoName: '',
   syncDir: '/xlp-reader-sync',
   syncShelf: true,
   syncProgress: true,
@@ -78,8 +96,30 @@ const DEFAULT_SYNC_CONFIG: SyncConfig = {
   syncClassifications: true,
   syncPresets: true,
   syncBookFiles: false,
+  syncCleaningRules: false,
   lastSyncedAt: '',
 };
+
+const DEFAULT_READING_STATS: ReadingStatsState = {
+  dailyGoalMinutes: 30,
+  totalSeconds: 0,
+  daily: {},
+};
+
+async function registerCustomFontFace(font: CustomFontRecord): Promise<void> {
+  if (typeof FontFace === 'undefined' || typeof document === 'undefined') return;
+  try {
+    const bytes = await readBinaryFile(`fonts/${font.id}.bin`);
+    if (!bytes) return;
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const face = new FontFace(font.name, copy.buffer);
+    const loaded = await face.load();
+    document.fonts.add(loaded);
+  } catch {
+    // ignore unsupported font binary
+  }
+}
 
 const DEFAULT_SECURITY_CONFIG: SecurityConfig = {
   biometricLockEnabled: false,
@@ -123,8 +163,44 @@ export interface AppStoreState extends PersistedData {
   getBookBytes(bookId: string): Promise<Uint8Array | null>;
   deleteBook(bookId: string): Promise<void>;
   toggleFavorite(bookId: string): void;
-  updateBookMeta(bookId: string, patch: Partial<Pick<BookRecord, 'title' | 'author' | 'category' | 'tags' | 'bookTypography'>>): void;
+  updateBookMeta(
+    bookId: string,
+    patch: Partial<
+      Pick<
+        BookRecord,
+        | 'title'
+        | 'author'
+        | 'category'
+        | 'tags'
+        | 'coverDataUrl'
+        | 'bookTypography'
+        | 'cleaningOverride'
+        | 'txtChapterRegex'
+        | 'comicDirection'
+      >
+    >
+  ): void;
+  batchUpdateBooks(
+    bookIds: string[],
+    updater: (book: BookRecord) => Partial<BookRecord>
+  ): void;
   updateProgress(bookId: string, progress: Partial<ReadingProgress>): void;
+
+  // Content Cleaning & TTS Pronunciation
+  updateCleaningConfig(patch: Partial<ContentCleaningConfig>): void;
+  addCleaningRule(rule: Omit<CleaningRule, 'id'>): void;
+  toggleCleaningRule(id: string): void;
+  deleteCleaningRule(id: string): void;
+  saveTtsPronunciationRule(rule: Omit<TtsPronunciationRule, 'id'> & { id?: string }): void;
+  deleteTtsPronunciationRule(id: string): void;
+
+  // Vocabulary, Reading Stats & Custom Fonts
+  addVocabularyItem(item: Omit<VocabularyItem, 'id' | 'createdAt'>): void;
+  removeVocabularyItem(id: string): void;
+  recordReadingSeconds(seconds: number): void;
+  setDailyGoalMinutes(minutes: number): void;
+  addCustomFont(fileName: string, bytes: Uint8Array): Promise<CustomFontRecord>;
+  deleteCustomFont(id: string): Promise<void>;
 
   // Bookmarks & Annotations
   addBookmark(bm: Omit<BookmarkRecord, 'id' | 'createdAt'>): void;
@@ -153,15 +229,22 @@ export interface AppStoreState extends PersistedData {
   applySyncedEntries(entries: Record<string, unknown>, nextClock: Record<string, number>): void;
   updateBackupConfig(patch: Partial<BackupConfig>, secret?: string): Promise<void>;
   getBackupSecret(): Promise<string>;
-  applyRestoredSnapshot(snapshot: {
-    books?: BookRecord[];
-    bookmarks?: BookmarkRecord[];
-    annotations?: AnnotationRecord[];
-    presets?: TypographyPreset[];
-    sources?: SourceProfile[];
-    providers?: ProviderProfile[];
-    secrets?: Record<string, string>;
-  }): Promise<void>;
+  applyRestoredSnapshot(
+    snapshot: {
+      books?: BookRecord[];
+      bookmarks?: BookmarkRecord[];
+      annotations?: AnnotationRecord[];
+      presets?: TypographyPreset[];
+      sources?: SourceProfile[];
+      providers?: ProviderProfile[];
+      cleaningConfig?: ContentCleaningConfig;
+      ttsPronunciationRules?: TtsPronunciationRule[];
+      vocabulary?: VocabularyItem[];
+      readingStats?: ReadingStatsState;
+      secrets?: Record<string, string>;
+    },
+    mode?: 'overwrite' | 'merge'
+  ): Promise<void>;
 
   // Audio queue
   setAudioQueue(items: AudioTrackItem[], startIndex?: number): void;
@@ -193,6 +276,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   syncClock: {},
   syncBaseline: {},
   backupConfig: { ...DEFAULT_BACKUP_CONFIG },
+  cleaningConfig: {
+    ...DEFAULT_CLEANING_CONFIG,
+    rules: DEFAULT_CLEANING_CONFIG.rules.map((r) => ({ ...r })),
+  },
+  ttsPronunciationRules: [],
+  vocabulary: [],
+  readingStats: { ...DEFAULT_READING_STATS },
+  customFonts: [],
 
   activeTab: 'library',
   openBookId: null,
@@ -231,8 +322,31 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           syncClock: parsed.syncClock || {},
           syncBaseline: parsed.syncBaseline || {},
           backupConfig: { ...DEFAULT_BACKUP_CONFIG, ...(parsed.backupConfig || {}) },
+          cleaningConfig: parsed.cleaningConfig
+            ? {
+                ...DEFAULT_CLEANING_CONFIG,
+                ...parsed.cleaningConfig,
+                rules: Array.isArray(parsed.cleaningConfig.rules)
+                  ? parsed.cleaningConfig.rules
+                  : DEFAULT_CLEANING_CONFIG.rules.map((r) => ({ ...r })),
+              }
+            : {
+                ...DEFAULT_CLEANING_CONFIG,
+                rules: DEFAULT_CLEANING_CONFIG.rules.map((r) => ({ ...r })),
+              },
+          ttsPronunciationRules: Array.isArray(parsed.ttsPronunciationRules)
+            ? parsed.ttsPronunciationRules
+            : [],
+          vocabulary: Array.isArray(parsed.vocabulary) ? parsed.vocabulary : [],
+          readingStats: parsed.readingStats
+            ? { ...DEFAULT_READING_STATS, ...parsed.readingStats }
+            : { ...DEFAULT_READING_STATS },
+          customFonts: Array.isArray(parsed.customFonts) ? parsed.customFonts : [],
           hydrated: true,
         });
+        for (const f of Array.isArray(parsed.customFonts) ? parsed.customFonts : []) {
+          void registerCustomFontFace(f);
+        }
         return;
       } catch {
         // fallback to defaults
@@ -263,6 +377,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       syncClock: s.syncClock,
       syncBaseline: s.syncBaseline,
       backupConfig: s.backupConfig,
+      cleaningConfig: s.cleaningConfig,
+      ttsPronunciationRules: s.ttsPronunciationRules,
+      vocabulary: s.vocabulary,
+      readingStats: s.readingStats,
+      customFonts: s.customFonts,
     };
     await writeKv(STATE_KEY, JSON.stringify(payload));
   },
@@ -699,10 +818,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       }
 
+      let nextCleaning = s.cleaningConfig;
+      if (entries['cleaning:config'] && typeof entries['cleaning:config'] === 'object') {
+        const remoteClean = entries['cleaning:config'] as Partial<ContentCleaningConfig>;
+        nextCleaning = {
+          ...s.cleaningConfig,
+          ...remoteClean,
+          rules: Array.isArray(remoteClean.rules) ? remoteClean.rules : s.cleaningConfig.rules,
+        };
+      }
+
       return {
         books: nextBooks,
         bookmarks: nextBookmarks,
         annotations: nextAnnotations,
+        cleaningConfig: nextCleaning,
         syncClock: nextClock,
         syncBaseline: { ...entries },
         syncConfig: { ...s.syncConfig, lastSyncedAt: now },
@@ -723,8 +853,30 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     return readSecret('source', '__backup__');
   },
 
-  async applyRestoredSnapshot(snapshot) {
+  async applyRestoredSnapshot(snapshot, mode = 'merge') {
     set((s) => {
+      if (mode === 'merge') {
+        const merged = mergeRestoredSnapshot(
+          {
+            books: s.books,
+            bookmarks: s.bookmarks,
+            annotations: s.annotations,
+            presets: s.presets,
+            sources: s.sources,
+            providers: s.providers,
+            vocabulary: s.vocabulary,
+          },
+          snapshot
+        );
+        return {
+          ...merged,
+          cleaningConfig: snapshot.cleaningConfig || s.cleaningConfig,
+          ttsPronunciationRules: snapshot.ttsPronunciationRules?.length
+            ? snapshot.ttsPronunciationRules
+            : s.ttsPronunciationRules,
+          readingStats: snapshot.readingStats || s.readingStats,
+        };
+      }
       const bookMap = new Map(s.books.map((b) => [b.id, b]));
       for (const b of snapshot.books || []) {
         bookMap.set(b.id, b);
@@ -744,6 +896,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         presets: snapshot.presets?.length ? snapshot.presets : s.presets,
         sources: Array.from(sourceMap.values()),
         providers: Array.from(providerMap.values()),
+        cleaningConfig: snapshot.cleaningConfig || s.cleaningConfig,
+        ttsPronunciationRules: snapshot.ttsPronunciationRules || s.ttsPronunciationRules,
+        vocabulary: snapshot.vocabulary || s.vocabulary,
+        readingStats: snapshot.readingStats || s.readingStats,
       };
     });
 
@@ -755,6 +911,145 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         }
       }
     }
+    await get().persist();
+  },
+
+  batchUpdateBooks(bookIds, updater) {
+    const idSet = new Set(bookIds);
+    set((s) => ({
+      books: s.books.map((b) => (idSet.has(b.id) ? { ...b, ...updater(b) } : b)),
+    }));
+    void get().persist();
+  },
+
+  updateCleaningConfig(patch) {
+    set((s) => ({ cleaningConfig: { ...s.cleaningConfig, ...patch } }));
+    void get().persist();
+  },
+
+  addCleaningRule(rule) {
+    set((s) => ({
+      cleaningConfig: {
+        ...s.cleaningConfig,
+        rules: [...s.cleaningConfig.rules, { ...rule, id: createId('rule') }],
+      },
+    }));
+    void get().persist();
+  },
+
+  toggleCleaningRule(id) {
+    set((s) => ({
+      cleaningConfig: {
+        ...s.cleaningConfig,
+        rules: s.cleaningConfig.rules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)),
+      },
+    }));
+    void get().persist();
+  },
+
+  deleteCleaningRule(id) {
+    set((s) => ({
+      cleaningConfig: {
+        ...s.cleaningConfig,
+        rules: s.cleaningConfig.rules.filter((r) => r.id !== id),
+      },
+    }));
+    void get().persist();
+  },
+
+  saveTtsPronunciationRule(rule) {
+    const id = rule.id || createId('pron');
+    set((s) => {
+      const exists = s.ttsPronunciationRules.some((r) => r.id === id);
+      const item: TtsPronunciationRule = {
+        id,
+        pattern: rule.pattern,
+        replacement: rule.replacement,
+        isRegex: rule.isRegex,
+        enabled: rule.enabled,
+      };
+      return {
+        ttsPronunciationRules: exists
+          ? s.ttsPronunciationRules.map((r) => (r.id === id ? item : r))
+          : [...s.ttsPronunciationRules, item],
+      };
+    });
+    void get().persist();
+  },
+
+  deleteTtsPronunciationRule(id) {
+    set((s) => ({
+      ttsPronunciationRules: s.ttsPronunciationRules.filter((r) => r.id !== id),
+    }));
+    void get().persist();
+  },
+
+  addVocabularyItem(item) {
+    set((s) => ({
+      vocabulary: [
+        { ...item, id: createId('voc'), createdAt: new Date().toISOString() },
+        ...s.vocabulary.filter((v) => v.word !== item.word),
+      ].slice(0, 500),
+    }));
+    void get().persist();
+  },
+
+  removeVocabularyItem(id) {
+    set((s) => ({ vocabulary: s.vocabulary.filter((v) => v.id !== id) }));
+    void get().persist();
+  },
+
+  recordReadingSeconds(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return;
+    const today = new Date().toISOString().slice(0, 10);
+    set((s) => {
+      const cur = s.readingStats.daily[today] || { date: today, seconds: 0, sessions: 1 };
+      return {
+        readingStats: {
+          ...s.readingStats,
+          totalSeconds: s.readingStats.totalSeconds + Math.round(seconds),
+          daily: {
+            ...s.readingStats.daily,
+            [today]: { ...cur, seconds: cur.seconds + Math.round(seconds) },
+          },
+        },
+      };
+    });
+    void get().persist();
+  },
+
+  setDailyGoalMinutes(minutes) {
+    set((s) => ({
+      readingStats: {
+        ...s.readingStats,
+        dailyGoalMinutes: Math.max(5, Math.min(480, Math.round(minutes))),
+      },
+    }));
+    void get().persist();
+  },
+
+  async addCustomFont(fileName, bytes) {
+    const ext = fileName.split('.').pop()?.toLowerCase() || 'ttf';
+    const format: CustomFontRecord['format'] =
+      ext === 'woff2' ? 'woff2' : ext === 'otf' ? 'opentype' : 'truetype';
+    const name = fileName.replace(/\.[^.]+$/, '').replace(/['"]/g, '').trim() || 'CustomFont';
+    const record: CustomFontRecord = {
+      id: createId('font'),
+      name,
+      fileName,
+      format,
+      addedAt: new Date().toISOString(),
+    };
+    await writeBinaryFile(`fonts/${record.id}.bin`, bytes);
+    await registerCustomFontFace(record);
+    set((s) => ({ customFonts: [...s.customFonts, record] }));
+    await get().persist();
+    return record;
+  },
+
+  async deleteCustomFont(id) {
+    await deleteBinaryFile(`fonts/${id}.bin`);
+    set((s) => ({ customFonts: s.customFonts.filter((f) => f.id !== id) }));
     await get().persist();
   },
 

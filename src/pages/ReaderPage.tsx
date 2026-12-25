@@ -3,20 +3,30 @@ import {
   ArrowLeft,
   Bookmark,
   BookmarkPlus,
+  BookMarked,
+  Download,
   Headphones,
   List,
   MessageSquareText,
   Search,
+  Send,
   Sparkles,
   Type,
   X,
 } from 'lucide-react';
 import mermaid from 'mermaid';
 import { useAppStore } from '../stores/app-store';
-import { parseBook } from '../core/engines/book-parser';
+import { BUILTIN_TXT_CHAPTER_PRESETS, parseBook } from '../core/engines/book-parser';
 import { runAiAnalysis, splitTextIntoSpeechSegments } from '../core/ai-tts/providers';
+import {
+  exportBookNotesJson,
+  exportBookNotesMarkdown,
+  formatAnnotationForMemos,
+} from '../core/export/notes-export';
+import { MemosSource } from '../core/sources/remote-sources';
 import { FONT_OPTIONS, READER_THEMES } from '../i18n/themes';
 import { PdfReaderView } from '../components/PdfReaderView';
+import { ComicReaderView } from '../components/ComicReaderView';
 import { hapticImpact } from '../core/platform/bridge';
 import type { ParsedBook, ReaderThemeId } from '../core/types';
 
@@ -30,17 +40,25 @@ export const ReaderPage: React.FC = () => {
     typography,
     presets,
     providers,
+    sources,
     activeAiProviderId,
+    cleaningConfig,
+    vocabulary,
+    customFonts,
     setOpenBookId,
     openDirectBook,
     saveDirectBookToLibrary,
     getBookBytes,
+    getSourceSecret,
     updateBookMeta,
     updateProgress,
     addBookmark,
     removeBookmark,
     addAnnotation,
     removeAnnotation,
+    addVocabularyItem,
+    removeVocabularyItem,
+    recordReadingSeconds,
     updateTypography,
     applyPreset,
     getProviderSecret,
@@ -68,7 +86,11 @@ export const ReaderPage: React.FC = () => {
 
   const [showChrome, setShowChrome] = useState(false);
   const [drawer, setDrawer] = useState<null | 'toc' | 'theme' | 'ai' | 'search'>(null);
-  const [tocTab, setTocTab] = useState<'chapters' | 'bookmarks' | 'notes'>('chapters');
+  const [tocTab, setTocTab] = useState<'chapters' | 'bookmarks' | 'notes' | 'vocab'>('chapters');
+  const [fullSearchHits, setFullSearchHits] = useState<
+    Array<{ chapterIndex: number; title: string; snippet: string }>
+  >([]);
+  const [fullSearching, setFullSearching] = useState(false);
 
   // Viewport dimensions for exact horizontal pagination & landscape dual-page
   const [vpSize, setVpSize] = useState({
@@ -95,8 +117,20 @@ export const ReaderPage: React.FC = () => {
     [typography, book?.bookTypography]
   );
   const theme = READER_THEMES[activeTypography.theme] || READER_THEMES.paper;
-  const fontCss =
-    FONT_OPTIONS.find((f) => f.id === activeTypography.fontFamily)?.css || FONT_OPTIONS[1].css;
+  const customFontMatch = customFonts.find((f) => `custom:${f.id}` === activeTypography.fontFamily);
+  const fontCss = customFontMatch
+    ? `"${customFontMatch.name}", serif`
+    : FONT_OPTIONS.find((f) => f.id === activeTypography.fontFamily)?.css || FONT_OPTIONS[1].css;
+
+  // Record active reading duration every 15 seconds (B3)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        recordReadingSeconds(15);
+      }
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [book?.id, directBook?.fileName, recordReadingSeconds]);
 
   const isLandscape = vpSize.w > vpSize.h && vpSize.w >= 560;
   const isDualPage =
@@ -150,12 +184,25 @@ export const ReaderPage: React.FC = () => {
           setOpenBookId(null);
           return;
         }
-        const p = await parseBook(activeFormat, fileName, bytes, (stage, pct) => {
-          if (!cancelled) {
-            setParseStage(stage);
-            setParsePercent(pct);
+        const effectiveCleaning = book?.cleaningOverride
+          ? { ...cleaningConfig, ...book.cleaningOverride }
+          : cleaningConfig;
+        const p = await parseBook(
+          activeFormat,
+          fileName,
+          bytes,
+          (stage, pct) => {
+            if (!cancelled) {
+              setParseStage(stage);
+              setParsePercent(pct);
+            }
+          },
+          {
+            bookId: book?.id,
+            cleaning: effectiveCleaning,
+            txtChapterRegex: book?.txtChapterRegex,
           }
-        });
+        );
         if (cancelled) return;
         setParsed(p);
 
@@ -183,7 +230,7 @@ export const ReaderPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [book?.id, directBook]);
+  }, [book?.id, book?.txtChapterRegex, directBook, cleaningConfig]);
 
   // Render Mermaid diagrams in Markdown
   useEffect(() => {
@@ -647,6 +694,25 @@ export const ReaderPage: React.FC = () => {
           }}
           onToggleChrome={() => setShowChrome((v) => !v)}
         />
+      ) : parsed?.format === 'cbz' && parsed.comicPages ? (
+        <ComicReaderView
+          pages={parsed.comicPages}
+          initialPage={book?.progress.chapterIndex || 0}
+          direction={book?.comicDirection || 'vertical'}
+          onChangeDirection={(dir) => {
+            if (book) updateBookMeta(book.id, { comicDirection: dir });
+          }}
+          onPageChange={(idx) => {
+            if (book) {
+              updateProgress(book.id, {
+                chapterIndex: idx,
+                chapterFraction: 0,
+                percent: parsed.comicPages!.length > 0 ? (idx + 1) / parsed.comicPages!.length : 0,
+              });
+            }
+          }}
+          onToggleChrome={() => setShowChrome((v) => !v)}
+        />
       ) : activeTypography.readingMode === 'paginated' ? (
         /* TRUE HORIZONTAL PAGINATED MODE (NO VERTICAL DRAG, LEFT/RIGHT TAP & SWIPE, LANDSCAPE DUAL-PAGE) */
         <div
@@ -879,13 +945,13 @@ export const ReaderPage: React.FC = () => {
           style={{ background: theme.surface, borderColor: theme.border }}
         >
           <div className="flex items-center justify-between px-5 py-3.5 border-b" style={{ borderColor: theme.border }}>
-            <div className="flex items-center gap-2 text-xs font-semibold">
-              {(['chapters', 'bookmarks', 'notes'] as const).map((tab) => (
+            <div className="flex items-center gap-1.5 text-xs font-semibold overflow-x-auto">
+              {(['chapters', 'bookmarks', 'notes', 'vocab'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
                   onClick={() => setTocTab(tab)}
-                  className={`px-3 py-1 rounded-full ${
+                  className={`px-2.5 py-1 rounded-full shrink-0 ${
                     tocTab === tab ? 'bg-amber-600 text-white' : 'opacity-65'
                   }`}
                 >
@@ -893,7 +959,9 @@ export const ReaderPage: React.FC = () => {
                     ? `目录 (${parsed?.chapters.length || 0})`
                     : tab === 'bookmarks'
                       ? `书签 (${bookBookmarks.length})`
-                      : `批注 (${bookAnnotations.length})`}
+                      : tab === 'notes'
+                        ? `批注 (${bookAnnotations.length})`
+                        : `生词 (${vocabulary.length})`}
                 </button>
               ))}
             </div>
@@ -950,38 +1018,134 @@ export const ReaderPage: React.FC = () => {
                   </div>
                 ))
               ))}
-            {tocTab === 'notes' &&
-              (bookAnnotations.length === 0 ? (
-                <p className="text-center text-xs opacity-60 py-8">长按选中文字即可添加批注</p>
-              ) : (
-                bookAnnotations.map((an) => (
-                  <div
-                    key={an.id}
-                    className="p-3 rounded-xl border space-y-1.5"
-                    style={{ borderColor: theme.border }}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <blockquote
-                        onClick={() => {
-                          goToChapter(an.chapterIndex);
-                          setDrawer(null);
-                        }}
-                        className="text-xs border-l-2 border-amber-500 pl-2 opacity-80 cursor-pointer line-clamp-3"
-                      >
-                        {an.quote}
-                      </blockquote>
+            {tocTab === 'notes' && (
+              <div className="space-y-2">
+                {book && bookAnnotations.length > 0 && (
+                  <div className="flex items-center gap-2 pb-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const md = exportBookNotesMarkdown(book, bookAnnotations, bookBookmarks);
+                        const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `${book.title}-笔记.md`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                        showToast('已导出 Markdown 读书笔记');
+                      }}
+                      className="flex-1 py-1.5 rounded-xl bg-amber-500/15 text-amber-600 text-xs font-semibold flex items-center justify-center gap-1"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      导出 Markdown
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const json = exportBookNotesJson(book, bookAnnotations, bookBookmarks);
+                        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `${book.title}-notes.json`;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                        showToast('已导出 JSON 笔记');
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 text-xs font-semibold"
+                    >
+                      JSON
+                    </button>
+                  </div>
+                )}
+                {bookAnnotations.length === 0 ? (
+                  <p className="text-center text-xs opacity-60 py-8">长按选中文字即可添加批注</p>
+                ) : (
+                  bookAnnotations.map((an) => (
+                    <div
+                      key={an.id}
+                      className="p-3 rounded-xl border space-y-1.5"
+                      style={{ borderColor: theme.border }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <blockquote
+                          onClick={() => {
+                            goToChapter(an.chapterIndex);
+                            setDrawer(null);
+                          }}
+                          className="text-xs border-l-2 border-amber-500 pl-2 opacity-80 cursor-pointer line-clamp-3"
+                        >
+                          {an.quote}
+                        </blockquote>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {book && sources.some((s) => s.type === 'memos') && (
+                            <button
+                              type="button"
+                              title="一键发送到 Memos"
+                              onClick={async () => {
+                                const memoSrc = sources.find((s) => s.type === 'memos');
+                                if (!memoSrc) return;
+                                try {
+                                  const secret = await getSourceSecret(memoSrc.id);
+                                  const content = formatAnnotationForMemos(book, an);
+                                  await new MemosSource({
+                                    baseUrl: memoSrc.baseUrl,
+                                    token: secret,
+                                  }).createPrivateMemo(content);
+                                  showToast('已发送到 Memos 私有笔记');
+                                } catch (err) {
+                                  showToast(err instanceof Error ? err.message : '发送 Memos 失败');
+                                }
+                              }}
+                              className="p-1 text-amber-600"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => removeAnnotation(an.id)}
+                            className="opacity-50 hover:text-red-500 p-1"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      {an.note && <p className="text-xs font-medium">{an.note}</p>}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+            {tocTab === 'vocab' && (
+              <div className="space-y-2">
+                {vocabulary.length === 0 ? (
+                  <p className="text-center text-xs opacity-60 py-8">选中生词并在 AI 助手中可一键收藏至生词本</p>
+                ) : (
+                  vocabulary.map((v) => (
+                    <div
+                      key={v.id}
+                      className="p-3 rounded-xl border flex items-start justify-between gap-2 text-xs"
+                      style={{ borderColor: theme.border }}
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-bold text-amber-600">{v.word}</div>
+                        {v.meaning && <div className="opacity-80 whitespace-pre-wrap">{v.meaning}</div>}
+                        {v.bookTitle && <div className="text-[10px] opacity-55">《{v.bookTitle}》</div>}
+                      </div>
                       <button
                         type="button"
-                        onClick={() => removeAnnotation(an.id)}
-                        className="opacity-50 hover:text-red-500 p-1"
+                        onClick={() => removeVocabularyItem(v.id)}
+                        className="opacity-50 hover:text-red-500 p-1 shrink-0"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                    {an.note && <p className="text-xs font-medium">{an.note}</p>}
-                  </div>
-                ))
-              ))}
+                  ))
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1130,7 +1294,7 @@ export const ReaderPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Font Family */}
+          {/* Font Family (Built-in + Custom Imported Fonts D3) */}
           <div className="grid grid-cols-2 gap-2">
             {FONT_OPTIONS.map((f) => (
               <button
@@ -1147,7 +1311,49 @@ export const ReaderPage: React.FC = () => {
                 {f.label}
               </button>
             ))}
+            {customFonts.map((cf) => (
+              <button
+                key={cf.id}
+                type="button"
+                onClick={() => updateTypography({ fontFamily: `custom:${cf.id}` })}
+                className={`px-3 py-2 rounded-xl border text-xs text-left truncate ${
+                  activeTypography.fontFamily === `custom:${cf.id}`
+                    ? 'border-amber-500 bg-amber-500/10 font-semibold'
+                    : ''
+                }`}
+                style={{
+                  borderColor:
+                    activeTypography.fontFamily === `custom:${cf.id}` ? undefined : theme.border,
+                  fontFamily: `"${cf.name}"`,
+                }}
+              >
+                {cf.name} (自定义)
+              </button>
+            ))}
           </div>
+
+          {/* TXT Custom Chapter Regex Selector (A3) */}
+          {book && activeFormat === 'txt' && (
+            <div className="space-y-1.5 pt-1">
+              <div className="text-[11px] opacity-65">TXT 分章正则规则</div>
+              <select
+                value={book.txtChapterRegex || ''}
+                onChange={(e) => {
+                  updateBookMeta(book.id, { txtChapterRegex: e.target.value });
+                  showToast('已切换分章规则并重新分章');
+                }}
+                className="w-full px-3 py-2 rounded-xl border bg-transparent text-xs outline-none"
+                style={{ borderColor: theme.border }}
+              >
+                <option value="">默认中英文章节识别</option>
+                {BUILTIN_TXT_CHAPTER_PRESETS.map((p) => (
+                  <option key={p.id} value={p.pattern}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {/* Toggles */}
           <div className="grid grid-cols-2 gap-2 text-xs pt-1">
@@ -1216,12 +1422,41 @@ export const ReaderPage: React.FC = () => {
               placeholder="全文搜索关键词..."
               className="flex-1 bg-transparent text-sm outline-none"
             />
+            <button
+              type="button"
+              disabled={!searchQuery.trim() || fullSearching || !parsed}
+              onClick={async () => {
+                if (!parsed || !searchQuery.trim()) return;
+                setFullSearching(true);
+                const q = searchQuery.trim().toLowerCase();
+                const hits: Array<{ chapterIndex: number; title: string; snippet: string }> = [];
+                for (let i = 0; i < parsed.chapters.length && hits.length < 80; i++) {
+                  const ch =
+                    parsed.chapters[i].text || !parsed.loadChapter
+                      ? parsed.chapters[i]
+                      : await parsed.loadChapter(i);
+                  const idx = ch.text.toLowerCase().indexOf(q);
+                  if (idx >= 0) {
+                    hits.push({
+                      chapterIndex: ch.index,
+                      title: ch.title,
+                      snippet: ch.text.slice(Math.max(0, idx - 30), idx + q.length + 60),
+                    });
+                  }
+                }
+                setFullSearchHits(hits);
+                setFullSearching(false);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-xs font-medium shrink-0 disabled:opacity-40"
+            >
+              {fullSearching ? '检索中...' : '全书检索'}
+            </button>
             <button type="button" onClick={() => setDrawer(null)} className="p-1 opacity-70">
               <X className="w-4 h-4" />
             </button>
           </div>
           <div className="overflow-y-auto p-3 space-y-2 flex-1">
-            {searchResults.map((hit, idx) => (
+            {(fullSearchHits.length > 0 ? fullSearchHits : searchResults).map((hit, idx) => (
               <button
                 key={idx}
                 type="button"
@@ -1260,7 +1495,10 @@ export const ReaderPage: React.FC = () => {
           </div>
           <div className="p-4 space-y-3 overflow-y-auto flex-1">
             <div className="flex flex-wrap gap-2">
-              {['总结本章核心要点', '提炼关键人物与概念', '用通俗语言解释难点'].map((q) => (
+              {(selectedQuote
+                ? ['精准翻译选中内容', '通俗解释这段话的含义', '分析这句话在上下文中的作用']
+                : ['总结本章核心要点', '提炼关键人物与概念', '用通俗语言解释难点']
+              ).map((q) => (
                 <button
                   key={q}
                   type="button"
@@ -1272,6 +1510,24 @@ export const ReaderPage: React.FC = () => {
                   {q}
                 </button>
               ))}
+              {selectedQuote && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    addVocabularyItem({
+                      word: selectedQuote.slice(0, 60),
+                      meaning: aiReply?.text?.slice(0, 300) || '',
+                      bookId: book?.id,
+                      bookTitle: activeTitle,
+                    });
+                    showToast('已加入生词本');
+                  }}
+                  className="px-3 py-1.5 rounded-full text-xs bg-amber-500/15 text-amber-600 font-semibold flex items-center gap-1"
+                >
+                  <BookMarked className="w-3.5 h-3.5" />
+                  存入生词本
+                </button>
+              )}
             </div>
             <div className="flex gap-2">
               <input

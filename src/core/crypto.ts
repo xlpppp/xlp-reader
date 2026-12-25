@@ -98,7 +98,7 @@ export function createId(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function detectBookFormat(fileName: string): 'md' | 'txt' | 'epub' | 'mobi' | 'azw3' | 'pdf' | null {
+export function detectBookFormat(fileName: string): 'md' | 'txt' | 'epub' | 'mobi' | 'azw3' | 'pdf' | 'cbz' | null {
   const lower = fileName.toLowerCase();
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'md';
   if (lower.endsWith('.txt')) return 'txt';
@@ -106,6 +106,7 @@ export function detectBookFormat(fileName: string): 'md' | 'txt' | 'epub' | 'mob
   if (lower.endsWith('.mobi')) return 'mobi';
   if (lower.endsWith('.azw3') || lower.endsWith('.azw')) return 'azw3';
   if (lower.endsWith('.pdf')) return 'pdf';
+  if (lower.endsWith('.cbz')) return 'cbz';
   return null;
 }
 

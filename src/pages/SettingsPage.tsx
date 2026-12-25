@@ -1,9 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import {
+  BarChart3,
   Cloud,
   Cpu,
   Database,
   DownloadCloud,
+  Eye,
+  Filter,
+  FolderOpen,
   Globe,
   HardDrive,
   HardDriveUpload,
@@ -13,6 +17,7 @@ import {
   RefreshCw,
   ScanFace,
   Trash2,
+  Type,
   Volume2,
 } from 'lucide-react';
 import { useAppStore } from '../stores/app-store';
@@ -23,14 +28,18 @@ import {
   fetchSeafileRepos,
   MemosSource,
 } from '../core/sources/remote-sources';
+import { OpdsSource } from '../core/sources/opds-source';
 import {
+  inspectFullBackup,
   listFullBackups,
   projectPortableEntries,
   restoreFullBackup,
   runFullBackup,
   syncMetadataJournal,
   type BackupIndexEntry,
+  type BackupSnapshotSummary,
 } from '../core/sync/sync-engine';
+import { RemoteTargetPickerModal } from '../components/RemoteTargetPickerModal';
 import {
   CHINESE_VOICES,
   defaultBaseUrlForProtocol,
@@ -74,6 +83,11 @@ export const SettingsPage: React.FC = () => {
     syncClock,
     syncBaseline,
     backupConfig,
+    cleaningConfig,
+    ttsPronunciationRules,
+    vocabulary,
+    readingStats,
+    customFonts,
     setLocale,
     setAppTheme,
     setAppSkin,
@@ -92,10 +106,39 @@ export const SettingsPage: React.FC = () => {
     updateBackupConfig,
     getBackupSecret,
     applyRestoredSnapshot,
+    updateCleaningConfig,
+    addCleaningRule,
+    toggleCleaningRule,
+    deleteCleaningRule,
+    saveTtsPronunciationRule,
+    deleteTtsPronunciationRule,
+    setDailyGoalMinutes,
+    addCustomFont,
+    deleteCustomFont,
     showToast,
   } = useAppStore();
 
-  const [section, setSection] = useState<'general' | 'sources' | 'ai' | 'sync'>('general');
+  const [section, setSection] = useState<'general' | 'sources' | 'ai' | 'rules' | 'sync'>('general');
+
+  // Target Picker modal state (shared by Sync & Backup)
+  const [pickerState, setPickerState] = useState<{
+    mode: 'sync' | 'backup';
+    source: SourceProfile;
+    secret: string;
+    initialRepoId?: string;
+    initialDir?: string;
+  } | null>(null);
+
+  // Content Cleaning & TTS Pronunciation rule inputs
+  const [newRuleName, setNewRuleName] = useState('');
+  const [newRuleMode, setNewRuleMode] = useState<'text' | 'regex'>('regex');
+  const [newRulePattern, setNewRulePattern] = useState('');
+  const [newRuleReplace, setNewRuleReplace] = useState('');
+  const [newPronPattern, setNewPronPattern] = useState('');
+  const [newPronReplace, setNewPronReplace] = useState('');
+
+  // Snapshot preview summary
+  const [previewSummary, setPreviewSummary] = useState<BackupSnapshotSummary | null>(null);
 
   // New/Edit Source form
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
@@ -231,6 +274,13 @@ export const SettingsPage: React.FC = () => {
       if (profile.type === 'memos') {
         const list = await new MemosSource({ baseUrl: profile.baseUrl, token: secret }).list();
         showToast(`连接成功！读取到 ${list.length} 条 Memo`);
+      } else if (profile.type === 'opds') {
+        const feed = await new OpdsSource({
+          baseUrl: profile.baseUrl,
+          username: profile.username,
+          password: secret,
+        }).fetchFeed();
+        showToast(`OPDS 连接成功！「${feed.title}」共 ${feed.entries.length} 条目`);
       } else if (profile.type === 'seafile' && !profile.repoId) {
         const repos = await fetchSeafileRepos({ baseUrl: profile.baseUrl, token: secret });
         showToast(`连接成功！共可访问 ${repos.length} 个资料库`);
@@ -314,7 +364,9 @@ export const SettingsPage: React.FC = () => {
   };
 
   const handleRunSync = async (resolved?: Record<string, 'local' | 'remote'>) => {
-    const src = sources.find((s) => s.id === syncConfig.sourceId && s.type !== 'memos');
+    const src = sources.find(
+      (s) => s.id === syncConfig.sourceId && (s.type === 'seafile' || s.type === 'webdav')
+    );
     if (!src) {
       showToast('请先选择一个 Seafile 或 WebDAV 文件源作为同步目标');
       return;
@@ -322,9 +374,14 @@ export const SettingsPage: React.FC = () => {
     setSyncing(true);
     try {
       const secret = await getSourceSecret(src.id);
-      const adapter = createRemoteAdapter(src, secret);
+      const adapter = createRemoteAdapter(
+        src,
+        secret,
+        undefined,
+        src.type === 'seafile' ? syncConfig.repoId || src.repoId : undefined
+      );
       const localEntries = projectPortableEntries(
-        { deviceId, books, bookmarks, annotations, presets },
+        { deviceId, books, bookmarks, annotations, presets, cleaningConfig },
         {
           shelf: syncConfig.syncShelf,
           progress: syncConfig.syncProgress,
@@ -332,6 +389,7 @@ export const SettingsPage: React.FC = () => {
           annotations: syncConfig.syncAnnotations,
           classifications: syncConfig.syncClassifications,
           presets: syncConfig.syncPresets,
+          cleaningRules: syncConfig.syncCleaningRules,
         }
       );
 
@@ -361,16 +419,34 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const getBackupAdapter = async () => {
-    if (!backupConfig.baseUrl) throw new Error('请先填写备份源地址');
+  const resolveBackupSourceAndSecret = async (): Promise<{
+    profile: SourceProfile;
+    secret: string;
+    repoIdOverride?: string;
+  }> => {
+    if (backupConfig.sourceMode !== 'custom' && backupConfig.sourceId) {
+      const reused = sources.find(
+        (s) => s.id === backupConfig.sourceId && (s.type === 'seafile' || s.type === 'webdav')
+      );
+      if (reused) {
+        const secret = await getSourceSecret(reused.id);
+        return {
+          profile: reused,
+          secret,
+          repoIdOverride:
+            reused.type === 'seafile' ? backupConfig.repoId || reused.repoId : undefined,
+        };
+      }
+    }
+    if (!backupConfig.baseUrl) throw new Error('请先选择要复用的文件源或填写自定义备份服务器地址');
     const secret = backupSecretInput.trim() || (await getBackupSecret());
     if (backupSecretInput.trim()) {
       await updateBackupConfig({}, backupSecretInput.trim());
     }
-    return createRemoteAdapter(
-      {
-        id: '__backup__',
-        name: 'Backup',
+    return {
+      profile: {
+        id: '__custom__',
+        name: '自定义备份源',
         type: backupConfig.type,
         baseUrl: backupConfig.baseUrl,
         repoId: backupConfig.repoId,
@@ -378,8 +454,47 @@ export const SettingsPage: React.FC = () => {
         username: backupConfig.username,
         updatedAt: '',
       },
-      secret
+      secret,
+      repoIdOverride: backupConfig.type === 'seafile' ? backupConfig.repoId : undefined,
+    };
+  };
+
+  const getBackupAdapter = async () => {
+    const { profile, secret, repoIdOverride } = await resolveBackupSourceAndSecret();
+    return createRemoteAdapter(profile, secret, undefined, repoIdOverride);
+  };
+
+  const handleOpenSyncPicker = async () => {
+    const src = sources.find(
+      (s) => s.id === syncConfig.sourceId && (s.type === 'seafile' || s.type === 'webdav')
     );
+    if (!src) {
+      showToast('请先在上方选择一个 Seafile 或 WebDAV 文件源');
+      return;
+    }
+    const secret = await getSourceSecret(src.id);
+    setPickerState({
+      mode: 'sync',
+      source: src,
+      secret,
+      initialRepoId: syncConfig.repoId || src.repoId || '',
+      initialDir: syncConfig.syncDir || '/',
+    });
+  };
+
+  const handleOpenBackupPicker = async () => {
+    try {
+      const { profile, secret, repoIdOverride } = await resolveBackupSourceAndSecret();
+      setPickerState({
+        mode: 'backup',
+        source: profile,
+        secret,
+        initialRepoId: repoIdOverride || '',
+        initialDir: backupConfig.backupDir || '/',
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '请先配置备份文件源');
+    }
   };
 
   const handleFullBackupNow = async () => {
@@ -408,6 +523,10 @@ export const SettingsPage: React.FC = () => {
           presets,
           sources,
           providers,
+          cleaningConfig,
+          ttsPronunciationRules,
+          vocabulary,
+          readingStats,
           secrets,
         },
         readBookBytes: (id) => readBinaryFile(`books/${id}.bin`),
@@ -427,6 +546,7 @@ export const SettingsPage: React.FC = () => {
       const adapter = await getBackupAdapter();
       const list = await listFullBackups(adapter, backupConfig.backupDir);
       setBackupList(list);
+      setPreviewSummary(null);
       showToast(`共发现 ${list.length} 个云端备份快照`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '读取备份列表失败');
@@ -435,8 +555,26 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const handleRestoreSnapshot = async (fileName: string) => {
-    if (!window.confirm(`确认从快照 ${fileName} 恢复书架、进度与配置？`)) return;
+  const handlePreviewSnapshot = async (fileName: string) => {
+    setBackupBusy(true);
+    try {
+      const adapter = await getBackupAdapter();
+      const summary = await inspectFullBackup({
+        adapter,
+        backupDir: backupConfig.backupDir,
+        fileName,
+      });
+      setPreviewSummary(summary);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '预览快照失败');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreSnapshot = async (fileName: string, mode: 'merge' | 'overwrite' = 'merge') => {
+    const modeLabel = mode === 'merge' ? '合并恢复（保留更新的本机进度）' : '覆盖恢复';
+    if (!window.confirm(`确认以「${modeLabel}」方式从快照 ${fileName} 恢复数据？`)) return;
     setBackupBusy(true);
     try {
       const adapter = await getBackupAdapter();
@@ -447,8 +585,8 @@ export const SettingsPage: React.FC = () => {
         hasBookBytes: async (id) => (await readBinaryFile(`books/${id}.bin`)) !== null,
         writeBookBytes: (id, bytes) => writeBinaryFile(`books/${id}.bin`, bytes),
       });
-      await applyRestoredSnapshot(snapshot);
-      showToast(`恢复完成！共合并 ${snapshot.books?.length || 0} 本书，下载原书 ${downloadedBooks} 本`);
+      await applyRestoredSnapshot(snapshot, mode);
+      showToast(`恢复完成！共处理 ${snapshot.books?.length || 0} 本书，下载原书 ${downloadedBooks} 本`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '恢复备份失败');
     } finally {
@@ -456,20 +594,42 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const handleImportFontFile = async (files: FileList | null) => {
+    if (!files || !files.length) return;
+    const file = files[0];
+    if (!/\.(ttf|otf|woff2)$/i.test(file.name)) {
+      showToast('仅支持 .ttf / .otf / .woff2 字体文件');
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const rec = await addCustomFont(file.name, bytes);
+      showToast(`已导入字体「${rec.name}」，可在阅读排版中选择`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '字体导入失败');
+    }
+  };
+
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const todayMinutes = Math.round((readingStats.daily[todayKey]?.seconds || 0) / 60);
+  const totalHours = (readingStats.totalSeconds / 3600).toFixed(1);
+  const goalPct = Math.min(100, Math.round((todayMinutes / Math.max(1, readingStats.dailyGoalMinutes)) * 100));
+
   return (
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.2.1 · 兼容桌面扩展 S215 协议</p>
+        <p className="text-xs opacity-60">v1.3.0 · 兼容桌面扩展 S216 协议</p>
       </header>
 
       {/* Section Tabs */}
       <div className="px-5 pb-3 flex items-center gap-2 overflow-x-auto">
         {(
           [
-            { id: 'general', label: '外观与语言', icon: Globe },
+            { id: 'general', label: '外观与统计', icon: Globe },
             { id: 'sources', label: '远程文件源', icon: Cloud },
             { id: 'ai', label: 'AI 与语音', icon: Cpu },
+            { id: 'rules', label: '净化与发音', icon: Filter },
             { id: 'sync', label: '同步与备份', icon: RefreshCw },
           ] as const
         ).map((tab) => {
@@ -667,6 +827,90 @@ export const SettingsPage: React.FC = () => {
               </div>
             </section>
 
+            {/* Reading Stats Dashboard (B3) */}
+            <section className="rounded-2xl app-card border p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-amber-600" />
+                  <h2 className="text-sm font-bold">阅读统计与每日目标</h2>
+                </div>
+                <span className="text-xs opacity-70">累计 {totalHours} 小时</span>
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span>今日阅读 {todayMinutes} / {readingStats.dailyGoalMinutes} 分钟</span>
+                  <span className="font-semibold text-amber-600">{goalPct}%</span>
+                </div>
+                <div className="h-2 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+                  <div className="h-full bg-amber-600 transition-all" style={{ width: `${goalPct}%` }} />
+                </div>
+              </div>
+              <div className="flex items-center justify-between text-xs pt-1">
+                <span className="opacity-70">每日目标（分钟）</span>
+                <div className="flex items-center gap-1.5">
+                  {[15, 30, 60, 90].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setDailyGoalMinutes(m)}
+                      className={`px-2 py-1 rounded-lg ${
+                        readingStats.dailyGoalMinutes === m
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-black/5 dark:bg-white/10'
+                      }`}
+                    >
+                      {m}m
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+
+            {/* Custom Fonts Import (D3) */}
+            <section className="rounded-2xl app-card border p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Type className="w-4 h-4 text-amber-600" />
+                  <h2 className="text-sm font-bold">自定义阅读字体（.ttf / .otf / .woff2）</h2>
+                </div>
+                <label className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-medium cursor-pointer">
+                  导入字体
+                  <input
+                    type="file"
+                    accept=".ttf,.otf,.woff2"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleImportFontFile(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+              {customFonts.length === 0 ? (
+                <div className="text-xs opacity-60">暂未导入自定义字体，导入后可在阅读排版面板中选用。</div>
+              ) : (
+                <div className="space-y-1.5">
+                  {customFonts.map((f) => (
+                    <div
+                      key={f.id}
+                      className="flex items-center justify-between p-2.5 rounded-xl bg-black/5 dark:bg-white/5 text-xs"
+                    >
+                      <span style={{ fontFamily: `"${f.name}"` }} className="font-medium truncate">
+                        {f.name} ({f.fileName})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void deleteCustomFont(f.id)}
+                        className="p-1 text-neutral-400 hover:text-rose-500"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
             <section className="rounded-2xl app-card border p-4 text-xs opacity-70 space-y-1">
               <div className="font-semibold">设备标识</div>
               <div className="font-mono">{deviceId}</div>
@@ -692,8 +936,8 @@ export const SettingsPage: React.FC = () => {
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                {(['seafile', 'webdav', 'memos'] as const).map((tp) => (
+              <div className="grid grid-cols-4 gap-2">
+                {(['seafile', 'webdav', 'memos', 'opds'] as const).map((tp) => (
                   <button
                     key={tp}
                     type="button"
@@ -1082,13 +1326,225 @@ export const SettingsPage: React.FC = () => {
           </div>
         )}
 
+        {/* Content Cleaning (A2) & TTS Pronunciation Dictionary (B4) */}
+        {section === 'rules' && (
+          <div className="space-y-4">
+            <section className="rounded-2xl app-card border p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-sm font-bold">正文净化引擎（广告过滤 / 多空行合并 / 繁简转换）</h2>
+                  <p className="text-[11px] opacity-60">无损原文件，同时作用于阅读展示与 TTS 朗读</p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={cleaningConfig.enabled}
+                  onChange={(e) => updateCleaningConfig({ enabled: e.target.checked })}
+                  className="w-4 h-4 accent-amber-600"
+                />
+              </div>
+
+              <label className="flex items-center justify-between text-xs pt-2 border-t border-black/5 dark:border-white/10">
+                <span>多空行合并（超过 3 个及以上空行合并为 2 个）</span>
+                <input
+                  type="checkbox"
+                  checked={cleaningConfig.collapseBlankLines}
+                  onChange={(e) => updateCleaningConfig({ collapseBlankLines: e.target.checked })}
+                  className="w-4 h-4 accent-amber-600"
+                />
+              </label>
+
+              <div className="flex items-center justify-between text-xs">
+                <span>简繁转换（离线）</span>
+                <div className="flex gap-1.5">
+                  {(
+                    [
+                      ['none', '关闭'],
+                      ['t2s', '繁→简'],
+                      ['s2t', '简→繁'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => updateCleaningConfig({ scriptConversion: mode })}
+                      className={`px-2.5 py-1 rounded-lg ${
+                        cleaningConfig.scriptConversion === mode
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-black/5 dark:bg-white/10'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-black/5 dark:border-white/10 space-y-2">
+                <div className="text-xs font-semibold">新增自定义过滤/替换规则</div>
+                <div className="grid grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    value={newRuleName}
+                    onChange={(e) => setNewRuleName(e.target.value)}
+                    placeholder="规则名称"
+                    className="col-span-2 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  />
+                  <select
+                    value={newRuleMode}
+                    onChange={(e) => setNewRuleMode(e.target.value as 'text' | 'regex')}
+                    className="px-2 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  >
+                    <option value="regex">正则</option>
+                    <option value="text">文本</option>
+                  </select>
+                </div>
+                <input
+                  type="text"
+                  value={newRulePattern}
+                  onChange={(e) => setNewRulePattern(e.target.value)}
+                  placeholder="匹配内容或正则表达式"
+                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs font-mono outline-none"
+                />
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newRuleReplace}
+                    onChange={(e) => setNewRuleReplace(e.target.value)}
+                    placeholder="替换为（留空表示删除）"
+                    className="flex-1 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newRulePattern.trim()) return;
+                      addCleaningRule({
+                        name: newRuleName.trim() || '自定义规则',
+                        enabled: true,
+                        mode: newRuleMode,
+                        pattern: newRulePattern,
+                        flags: 'gm',
+                        replacement: newRuleReplace,
+                        scope: 'global',
+                      });
+                      setNewRuleName('');
+                      setNewRulePattern('');
+                      setNewRuleReplace('');
+                      showToast('已添加过滤规则');
+                    }}
+                    className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold shrink-0"
+                  >
+                    添加
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 pt-2">
+                {cleaningConfig.rules.map((r) => (
+                  <div
+                    key={r.id}
+                    className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <label className="flex items-center gap-2 min-w-0 flex-1">
+                      <input
+                        type="checkbox"
+                        checked={r.enabled}
+                        onChange={() => toggleCleaningRule(r.id)}
+                        className="accent-amber-600 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-medium truncate">
+                          {r.name}{' '}
+                          <span className="text-[10px] opacity-60 uppercase">[{r.mode}]</span>
+                        </div>
+                        <div className="text-[10px] font-mono opacity-60 truncate">{r.pattern}</div>
+                      </div>
+                    </label>
+                    {!r.builtin && (
+                      <button
+                        type="button"
+                        onClick={() => deleteCleaningRule(r.id)}
+                        className="p-1 text-neutral-400 hover:text-rose-500 shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            {/* TTS Pronunciation Dictionary (B4) */}
+            <section className="rounded-2xl app-card border p-4 space-y-3">
+              <div>
+                <h2 className="text-sm font-bold">听书发音替换词典（多音字 / 专有名词）</h2>
+                <p className="text-[11px] opacity-60">仅在 TTS 合成朗读时生效，不改变页面显示正文</p>
+              </div>
+              <div className="grid grid-cols-5 gap-2">
+                <input
+                  type="text"
+                  value={newPronPattern}
+                  onChange={(e) => setNewPronPattern(e.target.value)}
+                  placeholder="原词（如 长乐）"
+                  className="col-span-2 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+                <input
+                  type="text"
+                  value={newPronReplace}
+                  onChange={(e) => setNewPronReplace(e.target.value)}
+                  placeholder="读音（如 常乐）"
+                  className="col-span-2 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!newPronPattern.trim() || !newPronReplace.trim()) return;
+                    saveTtsPronunciationRule({
+                      pattern: newPronPattern.trim(),
+                      replacement: newPronReplace.trim(),
+                      enabled: true,
+                    });
+                    setNewPronPattern('');
+                    setNewPronReplace('');
+                    showToast('已添加发音规则');
+                  }}
+                  className="rounded-xl bg-amber-600 text-white text-xs font-semibold"
+                >
+                  添加
+                </button>
+              </div>
+              {ttsPronunciationRules.length > 0 && (
+                <div className="space-y-1.5">
+                  {ttsPronunciationRules.map((pr) => (
+                    <div
+                      key={pr.id}
+                      className="flex items-center justify-between p-2.5 rounded-xl bg-black/5 dark:bg-white/5 text-xs"
+                    >
+                      <span>
+                        <span className="font-semibold">{pr.pattern}</span> →{' '}
+                        <span className="text-amber-600">{pr.replacement}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => deleteTtsPronunciationRule(pr.id)}
+                        className="p-1 text-neutral-400 hover:text-rose-500"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
         {/* Sync & Full Backup */}
         {section === 'sync' && (
           <div className="space-y-4">
             {/* Incremental Journal Sync */}
             <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-bold">跨端增量同步（进度 / 书签 / 批注）</h2>
+                <h2 className="text-sm font-bold">跨端增量同步（进度 / 书签 / 批注 / 规则）</h2>
                 {syncConfig.lastSyncedAt && (
                   <span className="text-[10px] text-neutral-500">
                     上次：{syncConfig.lastSyncedAt.slice(0, 16).replace('T', ' ')}
@@ -1097,25 +1553,47 @@ export const SettingsPage: React.FC = () => {
               </div>
               <select
                 value={syncConfig.sourceId}
-                onChange={(e) => updateSyncConfig({ sourceId: e.target.value })}
+                onChange={(e) => {
+                  const chosen = sources.find((s) => s.id === e.target.value);
+                  updateSyncConfig({
+                    sourceId: e.target.value,
+                    repoId: chosen?.type === 'seafile' ? chosen.repoId || '' : '',
+                    repoName: '',
+                  });
+                }}
                 className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
               >
                 <option value="">选择同步用远程文件源 (Seafile / WebDAV)...</option>
                 {sources
-                  .filter((s) => s.type !== 'memos')
+                  .filter((s) => s.type === 'seafile' || s.type === 'webdav')
                   .map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name} ({s.type.toUpperCase()})
                     </option>
                   ))}
               </select>
-              <input
-                type="text"
-                value={syncConfig.syncDir}
-                onChange={(e) => updateSyncConfig({ syncDir: e.target.value })}
-                placeholder="专用同步目录（如 /xlp-reader-sync）"
-                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={syncConfig.syncDir}
+                  onChange={(e) => updateSyncConfig({ syncDir: e.target.value })}
+                  placeholder="专用同步目录（如 /xlp-reader-sync）"
+                  className="flex-1 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleOpenSyncPicker()}
+                  className="px-3 py-2 rounded-xl bg-amber-500/15 text-amber-600 text-xs font-semibold flex items-center gap-1 shrink-0"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  浏览选库/目录
+                </button>
+              </div>
+              {syncConfig.repoId && (
+                <div className="text-[11px] opacity-70 px-1">
+                  目标资料库：{syncConfig.repoName || syncConfig.repoId}
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2 text-xs">
                 {(
                   [
@@ -1125,12 +1603,13 @@ export const SettingsPage: React.FC = () => {
                     ['syncAnnotations', '批注笔记'],
                     ['syncClassifications', '收藏与分类'],
                     ['syncPresets', '排版预设'],
+                    ['syncCleaningRules', '广告过滤与净化规则'],
                   ] as const
                 ).map(([key, label]) => (
                   <label key={key} className="flex items-center gap-2">
                     <input
                       type="checkbox"
-                      checked={syncConfig[key]}
+                      checked={Boolean(syncConfig[key])}
                       onChange={(e) => updateSyncConfig({ [key]: e.target.checked })}
                       className="accent-amber-600"
                     />
@@ -1208,63 +1687,137 @@ export const SettingsPage: React.FC = () => {
               )}
             </section>
 
-            {/* Full Backup & Restore (Desktop S208 Compatible) */}
+            {/* Full Backup & Restore (Desktop S208/S216 Compatible + Reuse File Source + Repo/Dir Picker) */}
             <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
-              <h2 className="text-sm font-bold">全量备份与一键恢复（互通桌面扩展 S208）</h2>
-              <div className="grid grid-cols-2 gap-2">
-                {(['seafile', 'webdav'] as const).map((tp) => (
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold">全量备份与一键恢复（互通桌面扩展）</h2>
+                <div className="flex gap-1 text-[11px]">
                   <button
-                    key={tp}
                     type="button"
-                    onClick={() => void updateBackupConfig({ type: tp })}
-                    className={`py-1.5 rounded-xl text-xs font-semibold border ${
-                      backupConfig.type === tp
-                        ? 'border-amber-500 bg-amber-500/10'
-                        : 'border-black/10 dark:border-white/10'
+                    onClick={() => void updateBackupConfig({ sourceMode: 'reuse' })}
+                    className={`px-2 py-1 rounded-lg ${
+                      backupConfig.sourceMode !== 'custom'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-black/5 dark:bg-white/10'
                     }`}
                   >
-                    {tp.toUpperCase()}
+                    复用文件源
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    onClick={() => void updateBackupConfig({ sourceMode: 'custom' })}
+                    className={`px-2 py-1 rounded-lg ${
+                      backupConfig.sourceMode === 'custom'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-black/5 dark:bg-white/10'
+                    }`}
+                  >
+                    自定义连接
+                  </button>
+                </div>
               </div>
-              <input
-                type="url"
-                value={backupConfig.baseUrl}
-                onChange={(e) => void updateBackupConfig({ baseUrl: e.target.value })}
-                placeholder="备份服务器 HTTPS 地址"
-                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
-              />
-              {backupConfig.type === 'seafile' ? (
-                <input
-                  type="text"
-                  value={backupConfig.repoId}
-                  onChange={(e) => void updateBackupConfig({ repoId: e.target.value })}
-                  placeholder="Seafile Repo ID (UUID)"
-                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
-                />
+
+              {backupConfig.sourceMode !== 'custom' ? (
+                <div className="space-y-2">
+                  <select
+                    value={backupConfig.sourceId || ''}
+                    onChange={(e) => {
+                      const chosen = sources.find((s) => s.id === e.target.value);
+                      void updateBackupConfig({
+                        sourceMode: 'reuse',
+                        sourceId: e.target.value,
+                        type: chosen?.type === 'webdav' ? 'webdav' : 'seafile',
+                        baseUrl: chosen?.baseUrl || '',
+                        repoId: chosen?.repoId || '',
+                        repoName: '',
+                      });
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  >
+                    <option value="">选择要复用的远程文件源 (Seafile / WebDAV)...</option>
+                    {sources
+                      .filter((s) => s.type === 'seafile' || s.type === 'webdav')
+                      .map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.type.toUpperCase()})
+                        </option>
+                      ))}
+                  </select>
+                  {backupConfig.repoId && (
+                    <div className="text-[11px] opacity-70 px-1">
+                      备份资料库：{backupConfig.repoName || backupConfig.repoId}
+                    </div>
+                  )}
+                </div>
               ) : (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(['seafile', 'webdav'] as const).map((tp) => (
+                      <button
+                        key={tp}
+                        type="button"
+                        onClick={() => void updateBackupConfig({ type: tp })}
+                        className={`py-1.5 rounded-xl text-xs font-semibold border ${
+                          backupConfig.type === tp
+                            ? 'border-amber-500 bg-amber-500/10'
+                            : 'border-black/10 dark:border-white/10'
+                        }`}
+                      >
+                        {tp.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="url"
+                    value={backupConfig.baseUrl}
+                    onChange={(e) => void updateBackupConfig({ baseUrl: e.target.value })}
+                    placeholder="备份服务器 HTTPS 地址"
+                    className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  />
+                  {backupConfig.type === 'seafile' ? (
+                    <input
+                      type="text"
+                      value={backupConfig.repoId}
+                      onChange={(e) => void updateBackupConfig({ repoId: e.target.value })}
+                      placeholder="Seafile Repo ID（可点击下方浏览选库）"
+                      className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      value={backupConfig.username}
+                      onChange={(e) => void updateBackupConfig({ username: e.target.value })}
+                      placeholder="WebDAV 用户名"
+                      className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    />
+                  )}
+                  <input
+                    type="password"
+                    value={backupSecretInput}
+                    onChange={(e) => setBackupSecretInput(e.target.value)}
+                    placeholder="Token / 密码（留空则使用已保存凭据）"
+                    className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  />
+                </>
+              )}
+
+              <div className="flex items-center gap-2">
                 <input
                   type="text"
-                  value={backupConfig.username}
-                  onChange={(e) => void updateBackupConfig({ username: e.target.value })}
-                  placeholder="WebDAV 用户名"
-                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  value={backupConfig.backupDir}
+                  onChange={(e) => void updateBackupConfig({ backupDir: e.target.value })}
+                  placeholder="备份目录（默认 /xlp-reader-backup）"
+                  className="flex-1 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
                 />
-              )}
-              <input
-                type="password"
-                value={backupSecretInput}
-                onChange={(e) => setBackupSecretInput(e.target.value)}
-                placeholder="Token / 密码（留空则使用已保存凭据）"
-                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
-              />
-              <input
-                type="text"
-                value={backupConfig.backupDir}
-                onChange={(e) => void updateBackupConfig({ backupDir: e.target.value })}
-                placeholder="备份目录（默认 /xlp-reader-backup）"
-                className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
-              />
+                <button
+                  type="button"
+                  onClick={() => void handleOpenBackupPicker()}
+                  className="px-3 py-2 rounded-xl bg-amber-500/15 text-amber-600 text-xs font-semibold flex items-center gap-1 shrink-0"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  浏览选库/目录
+                </button>
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -1285,21 +1838,51 @@ export const SettingsPage: React.FC = () => {
                   查看云端快照
                 </button>
               </div>
+
+              {previewSummary && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs space-y-1">
+                  <div className="font-semibold">快照摘要：{previewSummary.fileName}</div>
+                  <div className="opacity-80">
+                    来源：{previewSummary.app} · 书籍 {previewSummary.bookCount} 本 · 书签{' '}
+                    {previewSummary.bookmarkCount} · 批注 {previewSummary.annotationCount} · 文件源{' '}
+                    {previewSummary.sourceCount} · AI/TTS {previewSummary.providerCount} · 净化规则{' '}
+                    {previewSummary.cleaningRuleCount}
+                  </div>
+                </div>
+              )}
+
               {backupList.length > 0 && (
                 <div className="space-y-1.5 pt-2">
                   {backupList.map((item) => (
                     <div
                       key={item.fileName}
-                      className="flex items-center justify-between p-2.5 rounded-xl bg-black/5 dark:bg-white/5 text-xs"
+                      className="flex items-center justify-between gap-1.5 p-2.5 rounded-xl bg-black/5 dark:bg-white/5 text-xs"
                     >
-                      <span className="font-mono truncate pr-2">{item.fileName}</span>
+                      <span className="font-mono truncate flex-1">{item.fileName}</span>
                       <button
                         type="button"
                         disabled={backupBusy}
-                        onClick={() => void handleRestoreSnapshot(item.fileName)}
-                        className="px-2.5 py-1 rounded-lg bg-amber-600 text-white shrink-0"
+                        onClick={() => void handlePreviewSnapshot(item.fileName)}
+                        className="p-1.5 rounded-lg bg-black/10 dark:bg-white/10 shrink-0"
+                        title="预览快照摘要"
                       >
-                        一键恢复
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={backupBusy}
+                        onClick={() => void handleRestoreSnapshot(item.fileName, 'merge')}
+                        className="px-2 py-1 rounded-lg bg-amber-600 text-white shrink-0"
+                      >
+                        合并恢复
+                      </button>
+                      <button
+                        type="button"
+                        disabled={backupBusy}
+                        onClick={() => void handleRestoreSnapshot(item.fileName, 'overwrite')}
+                        className="px-2 py-1 rounded-lg bg-rose-600 text-white shrink-0"
+                      >
+                        覆盖
                       </button>
                     </div>
                   ))}
@@ -1309,6 +1892,36 @@ export const SettingsPage: React.FC = () => {
           </div>
         )}
       </main>
+
+      {pickerState && (
+        <RemoteTargetPickerModal
+          open={true}
+          title={pickerState.mode === 'sync' ? '选择增量同步资料库与目录' : '选择全量备份资料库与目录'}
+          source={pickerState.source}
+          secret={pickerState.secret}
+          initialRepoId={pickerState.initialRepoId}
+          initialDir={pickerState.initialDir}
+          onClose={() => setPickerState(null)}
+          onConfirm={(sel) => {
+            if (pickerState.mode === 'sync') {
+              updateSyncConfig({
+                repoId: sel.repoId,
+                repoName: sel.repoName || '',
+                syncDir: sel.directory,
+              });
+              showToast(`已设置同步目标：${sel.repoName ? `${sel.repoName} ` : ''}${sel.directory}`);
+            } else {
+              void updateBackupConfig({
+                repoId: sel.repoId,
+                repoName: sel.repoName || '',
+                backupDir: sel.directory,
+              });
+              showToast(`已设置备份目标：${sel.repoName ? `${sel.repoName} ` : ''}${sel.directory}`);
+            }
+            setPickerState(null);
+          }}
+        />
+      )}
     </div>
   );
 };

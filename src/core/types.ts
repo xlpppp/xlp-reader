@@ -1,4 +1,4 @@
-export type BookFormat = 'md' | 'txt' | 'epub' | 'mobi' | 'azw3' | 'pdf';
+export type BookFormat = 'md' | 'txt' | 'epub' | 'mobi' | 'azw3' | 'pdf' | 'cbz';
 
 export type Locale = 'zh-CN' | 'en';
 
@@ -34,7 +34,7 @@ export interface ReadingProgress {
 
 export interface BookSourceRef {
   sourceId: string;
-  sourceType: 'seafile' | 'webdav' | 'memos' | 'local';
+  sourceType: 'seafile' | 'webdav' | 'memos' | 'opds' | 'local';
   path: string;
   version?: string | null;
 }
@@ -55,6 +55,9 @@ export interface BookRecord {
   sourceRef?: BookSourceRef;
   progress: ReadingProgress;
   bookTypography?: Partial<TypographySettings>;
+  cleaningOverride?: Partial<ContentCleaningConfig>;
+  txtChapterRegex?: string;
+  comicDirection?: 'vertical' | 'rtl' | 'ltr';
 }
 
 export interface BookmarkRecord {
@@ -103,7 +106,7 @@ export interface TypographyPreset {
   settings: TypographySettings;
 }
 
-export type RemoteSourceType = 'seafile' | 'webdav' | 'memos';
+export type RemoteSourceType = 'seafile' | 'webdav' | 'memos' | 'opds';
 
 export interface SourceProfile {
   id: string;
@@ -155,9 +158,12 @@ export interface ProviderProfile {
 }
 
 export interface BackupConfig {
+  sourceMode?: 'reuse' | 'custom';
+  sourceId?: string;
   type: 'seafile' | 'webdav';
   baseUrl: string;
   repoId: string;
+  repoName?: string;
   rootPath: string;
   username: string;
   backupDir: string;
@@ -169,6 +175,8 @@ export interface BackupConfig {
 
 export interface SyncConfig {
   sourceId: string;
+  repoId?: string;
+  repoName?: string;
   syncDir: string;
   syncShelf: boolean;
   syncProgress: boolean;
@@ -177,7 +185,75 @@ export interface SyncConfig {
   syncClassifications: boolean;
   syncPresets: boolean;
   syncBookFiles: boolean;
+  syncCleaningRules?: boolean;
   lastSyncedAt: string;
+}
+
+export interface CleaningRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  mode: 'text' | 'regex';
+  pattern: string;
+  flags?: string;
+  replacement: string;
+  scope: 'global' | 'book';
+  bookId?: string;
+  formats?: BookFormat[];
+  builtin?: boolean;
+}
+
+export interface ContentCleaningConfig {
+  enabled: boolean;
+  collapseBlankLines: boolean; // Collapse 3+ consecutive blank lines into 2
+  scriptConversion: 'none' | 't2s' | 's2t';
+  rules: CleaningRule[];
+}
+
+export interface TtsPronunciationRule {
+  id: string;
+  pattern: string;
+  replacement: string;
+  isRegex?: boolean;
+  enabled: boolean;
+}
+
+export interface VocabularyItem {
+  id: string;
+  word: string;
+  meaning: string;
+  context?: string;
+  bookId?: string;
+  bookTitle?: string;
+  createdAt: string;
+}
+
+export interface DailyReadingStat {
+  date: string; // YYYY-MM-DD
+  seconds: number;
+  sessions: number;
+}
+
+export interface ReadingStatsState {
+  dailyGoalMinutes: number;
+  totalSeconds: number;
+  daily: Record<string, DailyReadingStat>;
+}
+
+export interface CustomFontRecord {
+  id: string;
+  name: string;
+  fileName: string;
+  format: 'truetype' | 'opentype' | 'woff2';
+  addedAt: string;
+}
+
+export interface ComicPageItem {
+  index: number;
+  name: string;
+  mimeType: string;
+  dataUrl?: string;
+  loadDataUrl?: () => Promise<string>;
 }
 
 export interface SecurityConfig {
@@ -247,6 +323,8 @@ export interface ParsedBook {
   pdfBytes?: Uint8Array;
   /** Present for EPUB/Foliate books */
   rawBytes?: Uint8Array;
+  /** Present for CBZ comic books */
+  comicPages?: ComicPageItem[];
 }
 
 export interface AudioTrackItem {

@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, List, Search } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, List, Search, ScanText, Copy } from 'lucide-react';
 import type { ReaderThemeSpec } from '../i18n/themes';
+import { runVisionOcr } from '../core/ai-tts/providers';
+import { useAppStore } from '../stores/app-store';
 
 interface PdfReaderViewProps {
   bytes: Uint8Array;
@@ -49,6 +51,38 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchHits, setSearchHits] = useState<Array<{ page: number; snippet: string }>>([]);
   const [searching, setSearching] = useState(false);
+  const [ocrOpen, setOcrOpen] = useState(false);
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [ocrText, setOcrText] = useState('');
+  const { providers, activeAiProviderId, getProviderSecret, showToast } = useAppStore();
+
+  const handleRunOcr = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const provider =
+      providers.find((p) => p.id === activeAiProviderId && p.purpose === 'ai') ||
+      providers.find((p) => p.purpose === 'ai');
+    if (!provider) {
+      showToast('请先在设置中配置支持多模态的 AI 模型（如 qwen-vl-max / gemini）');
+      return;
+    }
+    if (!window.confirm(`将当前第 ${page} 页渲染图像发送至「${provider.name}」进行 AI 识图 OCR？`)) {
+      return;
+    }
+    setOcrOpen(true);
+    setOcrLoading(true);
+    setOcrText('');
+    try {
+      const apiKey = await getProviderSecret(provider.id);
+      const imageDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      const res = await runVisionOcr({ profile: provider, apiKey, imageDataUrl });
+      setOcrText(res.text || '（未识别到文字）');
+    } catch (err) {
+      setOcrText(`识图失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setOcrLoading(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -290,7 +324,49 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
         >
           <Search className="w-4 h-4" />
         </button>
+        <button
+          type="button"
+          onClick={() => void handleRunOcr()}
+          className="p-1.5 rounded-full"
+          aria-label="AI 识图 OCR"
+          title="AI 识图 OCR"
+        >
+          <ScanText className="w-4 h-4" />
+        </button>
       </div>
+
+      {/* PDF Multimodal AI OCR Sheet */}
+      {ocrOpen && (
+        <div
+          className="fixed inset-x-0 bottom-0 z-40 max-h-[65vh] rounded-t-3xl border-t shadow-2xl flex flex-col"
+          style={{ background: theme.surface, borderColor: theme.border, color: theme.text }}
+        >
+          <div className="flex items-center justify-between px-5 py-3.5 border-b" style={{ borderColor: theme.border }}>
+            <span className="font-semibold text-sm">第 {page} 页 AI 识图 OCR</span>
+            <div className="flex items-center gap-2">
+              {ocrText && !ocrLoading && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(ocrText);
+                    showToast('已复制 OCR 文本');
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-xs flex items-center gap-1"
+                >
+                  <Copy className="w-3 h-3" />
+                  复制
+                </button>
+              )}
+              <button type="button" onClick={() => setOcrOpen(false)} className="text-xs opacity-70">
+                关闭
+              </button>
+            </div>
+          </div>
+          <div className="overflow-y-auto p-4 text-xs leading-relaxed whitespace-pre-wrap select-text">
+            {ocrLoading ? '正在通过多模态 AI 识别当前页文字...' : ocrText}
+          </div>
+        </div>
+      )}
 
       {/* PDF Outline Sheet */}
       {showOutline && (

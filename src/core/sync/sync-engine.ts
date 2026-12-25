@@ -5,11 +5,15 @@ import type {
   BackupConfig,
   BookmarkRecord,
   BookRecord,
+  ContentCleaningConfig,
   ProviderProfile,
+  ReadingStatsState,
   SourceProfile,
   SyncConflictItem,
   SyncResult,
+  TtsPronunciationRule,
   TypographyPreset,
+  VocabularyItem,
 } from '../types';
 
 const ID_RE = /^[a-f0-9]{64}$/;
@@ -24,6 +28,7 @@ export interface SyncPayloadState {
   bookmarks: BookmarkRecord[];
   annotations: AnnotationRecord[];
   presets: TypographyPreset[];
+  cleaningConfig?: ContentCleaningConfig;
 }
 
 export interface JournalRecord {
@@ -93,6 +98,7 @@ export function projectPortableEntries(
     annotations: boolean;
     classifications: boolean;
     presets: boolean;
+    cleaningRules?: boolean;
   }
 ): Record<string, unknown> {
   const entries: Record<string, unknown> = {};
@@ -193,6 +199,15 @@ export function projectPortableEntries(
         textIndent: preset.settings.textIndent,
       };
     }
+  }
+
+  if (scopes.cleaningRules && state.cleaningConfig) {
+    entries['cleaning:config'] = {
+      enabled: state.cleaningConfig.enabled,
+      collapseBlankLines: state.cleaningConfig.collapseBlankLines,
+      scriptConversion: state.cleaningConfig.scriptConversion,
+      rules: state.cleaningConfig.rules.slice(0, 100),
+    };
   }
 
   return entries;
@@ -454,7 +469,23 @@ export interface FullBackupSnapshot {
   presets: TypographyPreset[];
   sources: SourceProfile[];
   providers: ProviderProfile[];
+  cleaningConfig?: ContentCleaningConfig;
+  ttsPronunciationRules?: TtsPronunciationRule[];
+  vocabulary?: VocabularyItem[];
+  readingStats?: ReadingStatsState;
   secrets?: Record<string, string>;
+}
+
+export interface BackupSnapshotSummary {
+  fileName: string;
+  createdAt: string;
+  app: string;
+  bookCount: number;
+  bookmarkCount: number;
+  annotationCount: number;
+  sourceCount: number;
+  providerCount: number;
+  cleaningRuleCount: number;
 }
 
 export interface BackupIndexEntry {
@@ -524,6 +555,95 @@ export async function listFullBackups(
       sizeBytes: e.size || 0,
     }))
     .sort((a, b) => b.fileName.localeCompare(a.fileName));
+}
+
+export async function inspectFullBackup(params: {
+  adapter: RemoteSourceAdapter;
+  backupDir: string;
+  fileName: string;
+  signal?: AbortSignal;
+}): Promise<BackupSnapshotSummary> {
+  const dir = safePath(params.backupDir || '/xlp-reader-backup');
+  const raw = await params.adapter.read(`${dir}/${params.fileName}`, {
+    signal: params.signal,
+    limit: 32 * 1024 * 1024,
+  });
+  const snapshot = JSON.parse(decodeUtf8(raw)) as FullBackupSnapshot;
+  return {
+    fileName: params.fileName,
+    createdAt: snapshot.createdAt || '',
+    app: snapshot.app || 'unknown',
+    bookCount: Array.isArray(snapshot.books) ? snapshot.books.length : 0,
+    bookmarkCount: Array.isArray(snapshot.bookmarks) ? snapshot.bookmarks.length : 0,
+    annotationCount: Array.isArray(snapshot.annotations) ? snapshot.annotations.length : 0,
+    sourceCount: Array.isArray(snapshot.sources) ? snapshot.sources.length : 0,
+    providerCount: Array.isArray(snapshot.providers) ? snapshot.providers.length : 0,
+    cleaningRuleCount: Array.isArray(snapshot.cleaningConfig?.rules)
+      ? snapshot.cleaningConfig!.rules.length
+      : 0,
+  };
+}
+
+/**
+ * Merge a restored backup snapshot into current local state without overwriting newer local reading progress.
+ */
+export function mergeRestoredSnapshot(
+  local: {
+    books: BookRecord[];
+    bookmarks: BookmarkRecord[];
+    annotations: AnnotationRecord[];
+    presets: TypographyPreset[];
+    sources: SourceProfile[];
+    providers: ProviderProfile[];
+    vocabulary?: VocabularyItem[];
+  },
+  remote: Partial<FullBackupSnapshot>
+): {
+  books: BookRecord[];
+  bookmarks: BookmarkRecord[];
+  annotations: AnnotationRecord[];
+  presets: TypographyPreset[];
+  sources: SourceProfile[];
+  providers: ProviderProfile[];
+  vocabulary: VocabularyItem[];
+} {
+  const bookMap = new Map<string, BookRecord>();
+  for (const b of local.books) bookMap.set(b.id, b);
+  for (const rb of remote.books || []) {
+    const existing = bookMap.get(rb.id);
+    if (!existing) {
+      bookMap.set(rb.id, rb);
+    } else {
+      const localTs = existing.progress?.updatedAt || '';
+      const remoteTs = rb.progress?.updatedAt || '';
+      bookMap.set(rb.id, {
+        ...rb,
+        ...existing,
+        progress: remoteTs > localTs ? rb.progress : existing.progress,
+        tags: Array.from(new Set([...(existing.tags || []), ...(rb.tags || [])])).slice(0, 12),
+        favorite: existing.favorite || rb.favorite,
+      });
+    }
+  }
+
+  const dedupeById = <T extends { id: string }>(a: T[], b: T[] | undefined): T[] => {
+    const map = new Map<string, T>();
+    for (const item of a) map.set(item.id, item);
+    for (const item of b || []) {
+      if (!map.has(item.id)) map.set(item.id, item);
+    }
+    return Array.from(map.values());
+  };
+
+  return {
+    books: Array.from(bookMap.values()),
+    bookmarks: dedupeById(local.bookmarks, remote.bookmarks),
+    annotations: dedupeById(local.annotations, remote.annotations),
+    presets: dedupeById(local.presets, remote.presets).slice(0, 5),
+    sources: dedupeById(local.sources, remote.sources),
+    providers: dedupeById(local.providers, remote.providers),
+    vocabulary: dedupeById(local.vocabulary || [], remote.vocabulary),
+  };
 }
 
 export async function restoreFullBackup(params: {

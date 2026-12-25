@@ -209,3 +209,10 @@ select {
   padding: 0.5rem 0;
   text-align: center;
 }
+
+.reader-prose p.blank-line {
+  height: 0.9em;
+  margin: 0;
+  padding: 0;
+  text-indent: 0 !important;
+}

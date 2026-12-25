@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../stores/app-store';
 import { synthesizeSpeech } from '../core/ai-tts/providers';
+import { applyTtsPronunciationRules } from '../core/engines/content-cleaner';
 import { sha256Hex } from '../core/crypto';
 import { readBinaryFile, writeBinaryFile } from '../core/platform/bridge';
 
@@ -23,6 +24,7 @@ export const AudioPage: React.FC = () => {
     sleepTimerMinutes,
     providers,
     activeTtsProviderId,
+    ttsPronunciationRules,
     setAudioIndex,
     setAudioPlaying,
     setAudioSpeed,
@@ -105,7 +107,8 @@ export const AudioPage: React.FC = () => {
             return;
           }
           speechSynthesis.cancel();
-          const utter = new SpeechSynthesisUtterance(currentTrack.text);
+          const spoken = applyTtsPronunciationRules(currentTrack.text, ttsPronunciationRules);
+          const utter = new SpeechSynthesisUtterance(spoken);
           utter.lang = 'zh-CN';
           utter.rate = audioSpeed;
           utter.onend = () => {
@@ -123,9 +126,10 @@ export const AudioPage: React.FC = () => {
           return;
         }
 
-        // Cloud TTS with persistent sandbox cache
+        // Cloud TTS with persistent sandbox cache + pronunciation dictionary (B4)
+        const spokenText = applyTtsPronunciationRules(currentTrack.text, ttsPronunciationRules);
         const cacheKey = await sha256Hex(
-          `${ttsProvider.protocol}|${ttsProvider.model}|${ttsProvider.voice || ''}|${currentTrack.text}`
+          `${ttsProvider.protocol}|${ttsProvider.model}|${ttsProvider.voice || ''}|${spokenText}`
         );
         let bytes = await readBinaryFile(`audio/${cacheKey}.bin`);
 
@@ -140,11 +144,32 @@ export const AudioPage: React.FC = () => {
           const result = await synthesizeSpeech({
             profile: ttsProvider,
             apiKey,
-            text: currentTrack.text,
+            text: spokenText,
           });
           if (cancelled) return;
           bytes = result.bytes;
           await writeBinaryFile(`audio/${cacheKey}.bin`, bytes);
+        }
+
+        // Pre-synthesize next segment silently while current segment plays (B4)
+        const nextTrack = audioQueue[audioIndex + 1];
+        if (nextTrack && ttsProvider) {
+          void (async () => {
+            try {
+              const nextSpoken = applyTtsPronunciationRules(nextTrack.text, ttsPronunciationRules);
+              const nextKey = await sha256Hex(
+                `${ttsProvider.protocol}|${ttsProvider.model}|${ttsProvider.voice || ''}|${nextSpoken}`
+              );
+              const hit = await readBinaryFile(`audio/${nextKey}.bin`);
+              if (hit || cancelled) return;
+              const apiKey = await getProviderSecret(ttsProvider.id);
+              if (!apiKey && ttsProvider.protocol !== 'openai-tts') return;
+              const pre = await synthesizeSpeech({ profile: ttsProvider, apiKey, text: nextSpoken });
+              await writeBinaryFile(`audio/${nextKey}.bin`, pre.bytes);
+            } catch {
+              // ignore silent prefetch errors
+            }
+          })();
         }
 
         if (cancelled) return;

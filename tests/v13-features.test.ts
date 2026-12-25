@@ -1,0 +1,256 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applyCleaningToHtml,
+  applyCleaningToText,
+  applyTtsPronunciationRules,
+  BUILTIN_AD_RULES,
+  collapseExcessBlankLinesHtml,
+  collapseExcessBlankLinesText,
+  convertChineseScript,
+  DEFAULT_CLEANING_CONFIG,
+} from '../src/core/engines/content-cleaner';
+import { BUILTIN_TXT_CHAPTER_PRESETS, parseTxtBook } from '../src/core/engines/book-parser';
+import {
+  exportBookNotesJson,
+  exportBookNotesMarkdown,
+  formatAnnotationForMemos,
+  parseBookMetaFromFileName,
+} from '../src/core/export/notes-export';
+import { mergeRestoredSnapshot } from '../src/core/sync/sync-engine';
+import { OpdsSource } from '../src/core/sources/opds-source';
+import { detectBookFormat, encodeUtf8 } from '../src/core/crypto';
+
+describe('Content Cleaner (A2) & TTS Pronunciation (B4)', () => {
+  it('collapses 3 or more consecutive blank lines into exactly 2 while preserving 1 or 2', () => {
+    const sample = '第一段\n\n第二段\n\n\n第三段\n\n\n\n第四段\n\n\n\n\n\n第五段';
+    const result = collapseExcessBlankLinesText(sample);
+    // 1 blank line -> 2 newlines; 2 blank lines -> 3 newlines; 3+ blank lines -> 3 newlines (2 blank lines)
+    expect(result).toBe('第一段\n\n第二段\n\n\n第三段\n\n\n第四段\n\n\n第五段');
+  });
+
+  it('protects fenced code blocks in Markdown when collapsing blank lines', () => {
+    const md = 'Intro\n\n\n\n```js\nconst a = 1;\n\n\n\nconst b = 2;\n```\n\n\n\nOutro';
+    const result = collapseExcessBlankLinesText(md, { protectMarkdown: true });
+    expect(result).toContain('const a = 1;\n\n\n\nconst b = 2;');
+    expect(result.startsWith('Intro\n\n\n```js')).toBe(true);
+    expect(result.endsWith('```\n\n\nOutro')).toBe(true);
+  });
+
+  it('collapses 3+ empty HTML paragraphs or <br> into 2', () => {
+    const html = '<p>A</p><p></p><p>&nbsp;</p><p><br></p><p></p><p>B</p><br><br><br><br>';
+    const cleaned = collapseExcessBlankLinesHtml(html);
+    expect((cleaned.match(/class="blank-line"/g) || []).length).toBe(2);
+    expect(cleaned.endsWith('<br><br>')).toBe(true);
+  });
+
+  it('filters built-in and custom ad rules safely and counts hits', () => {
+    const text = [
+      '正文第一句。',
+      '本章未完，点击下一页继续阅读',
+      '（求月票求推荐票！）',
+      '自定义水印XYZ',
+      '正文第二句。',
+    ].join('\n');
+    const cfg = {
+      ...DEFAULT_CLEANING_CONFIG,
+      enabled: true,
+      rules: [
+        ...BUILTIN_AD_RULES,
+        {
+          id: 'custom-1',
+          name: '去水印',
+          enabled: true,
+          mode: 'text' as const,
+          pattern: '自定义水印XYZ',
+          replacement: '',
+          scope: 'global' as const,
+        },
+      ],
+    };
+    const res = applyCleaningToText(text, cfg, { format: 'txt' });
+    expect(res.hitCount).toBe(3);
+    expect(res.text).toContain('正文第一句。');
+    expect(res.text).toContain('正文第二句。');
+    expect(res.text).not.toContain('本章未完');
+    expect(res.text).not.toContain('求月票');
+    expect(res.text).not.toContain('自定义水印XYZ');
+  });
+
+  it('converts Traditional <-> Simplified Chinese offline', () => {
+    expect(convertChineseScript('閱讀筆記與系統設定', 't2s')).toBe('阅读笔记与系统设定');
+    expect(convertChineseScript('阅读笔记与系统设定', 's2t')).toBe('閱讀筆記與系統設定');
+  });
+
+  it('cleans HTML text nodes without corrupting tags and applies TTS pronunciation rules', () => {
+    const res = applyCleaningToHtml('<p>正文内容</p><p>本章未完，请点击下一页</p>', {
+      ...DEFAULT_CLEANING_CONFIG,
+      enabled: true,
+    });
+    expect(res.hitCount).toBe(1);
+    expect(res.html).toContain('正文内容');
+    expect(res.html).not.toContain('本章未完');
+
+    const ttsText = applyTtsPronunciationRules('主角重塑了长乐宫的秘境', [
+      { id: 'p1', pattern: '长乐', replacement: '常乐', enabled: true },
+      { id: 'p2', pattern: '重塑', replacement: '崇塑', enabled: true },
+    ]);
+    expect(ttsText).toBe('主角崇塑了常乐宫的秘境');
+  });
+});
+
+describe('Custom TXT Chapter Splitting (A3) & CBZ Format Detection (D1)', () => {
+  it('supports custom numeric TXT chapter regex and preserves up to 2 blank lines', () => {
+    const raw = '001 启程\n第一段\n\n\n\n\n第二段\n002 相遇\n第三段';
+    const parsed = parseTxtBook('demo.txt', encodeUtf8(raw), {
+      txtChapterRegex: BUILTIN_TXT_CHAPTER_PRESETS[1].pattern,
+      cleaning: { ...DEFAULT_CLEANING_CONFIG, collapseBlankLines: true },
+    });
+    expect(parsed.chapters.length).toBe(2);
+    expect(parsed.chapters[0].title).toBe('001 启程');
+    expect(parsed.chapters[1].title).toBe('002 相遇');
+    expect((parsed.chapters[0].html?.match(/class="blank-line"/g) || []).length).toBe(2);
+  });
+
+  it('detects .cbz comic format', () => {
+    expect(detectBookFormat('Vol01.cbz')).toBe('cbz');
+  });
+});
+
+describe('Notes Export & Memos Formatter (B1) & Filename Metadata Scraper (C3)', () => {
+  it('exports Markdown/JSON and formats Memos payload', () => {
+    const book = { id: 'a'.repeat(64), title: '三体', author: '刘慈欣', fileName: '三体.epub' };
+    const an = {
+      id: 'an1',
+      bookId: book.id,
+      chapterIndex: 2,
+      chapterFraction: 0.4,
+      quote: '给岁月以文明',
+      note: '经典台词',
+      color: 'amber' as const,
+      createdAt: '2026-12-25T08:00:00Z',
+      updatedAt: '2026-12-25T08:00:00Z',
+    };
+    const md = exportBookNotesMarkdown(book, [an], []);
+    expect(md).toContain('# 三体');
+    expect(md).toContain('> 给岁月以文明');
+    expect(md).toContain('经典台词');
+
+    const json = JSON.parse(exportBookNotesJson(book, [an], []));
+    expect(json.annotations).toHaveLength(1);
+
+    const memo = formatAnnotationForMemos(book, an);
+    expect(memo).toContain('#读书笔记 #三体');
+    expect(memo).toContain('> 给岁月以文明');
+  });
+
+  it('parses book title and author from common file names', () => {
+    expect(parseBookMetaFromFileName('《三体》刘慈欣.epub')).toEqual({ title: '三体', author: '刘慈欣' });
+    expect(parseBookMetaFromFileName('[东野圭吾] 白夜行.txt')).toEqual({ title: '白夜行', author: '东野圭吾' });
+    expect(parseBookMetaFromFileName('人类简史（尤瓦尔·赫拉利）.pdf')).toEqual({
+      title: '人类简史',
+      author: '尤瓦尔·赫拉利',
+    });
+    expect(parseBookMetaFromFileName('Dune - Frank Herbert.epub')).toEqual({
+      title: 'Dune',
+      author: 'Frank Herbert',
+    });
+  });
+});
+
+describe('Merge Restore (C1) & OPDS Catalog Parser (C2)', () => {
+  it('merges remote backup without overwriting newer local reading progress', () => {
+    const id1 = '1'.repeat(64);
+    const id2 = '2'.repeat(64);
+    const merged = mergeRestoredSnapshot(
+      {
+        books: [
+          {
+            id: id1,
+            fileName: 'a.epub',
+            title: 'A',
+            author: '',
+            format: 'epub',
+            size: 100,
+            addedAt: '2026-12-01T00:00:00Z',
+            favorite: false,
+            category: '',
+            tags: ['local'],
+            progress: { chapterIndex: 5, chapterFraction: 0.5, percent: 0.5, updatedAt: '2026-12-25T10:00:00Z' },
+          },
+        ],
+        bookmarks: [],
+        annotations: [],
+        presets: [],
+        sources: [],
+        providers: [],
+      },
+      {
+        books: [
+          {
+            id: id1,
+            fileName: 'a.epub',
+            title: 'A',
+            author: '',
+            format: 'epub',
+            size: 100,
+            addedAt: '2026-12-01T00:00:00Z',
+            favorite: true,
+            category: '',
+            tags: ['remote'],
+            progress: { chapterIndex: 2, chapterFraction: 0.1, percent: 0.2, updatedAt: '2026-12-20T10:00:00Z' },
+          },
+          {
+            id: id2,
+            fileName: 'b.txt',
+            title: 'B',
+            author: '',
+            format: 'txt',
+            size: 200,
+            addedAt: '2026-12-02T00:00:00Z',
+            favorite: false,
+            category: '',
+            tags: [],
+            progress: { chapterIndex: 0, chapterFraction: 0, percent: 0, updatedAt: '2026-12-02T00:00:00Z' },
+          },
+        ],
+      }
+    );
+    expect(merged.books).toHaveLength(2);
+    const b1 = merged.books.find((b) => b.id === id1)!;
+    expect(b1.progress.chapterIndex).toBe(5); // kept newer local progress
+    expect(b1.favorite).toBe(true); // merged favorite
+    expect(b1.tags).toEqual(['local', 'remote']);
+  });
+
+  it('parses OPDS Atom XML feed entries and acquisition links', async () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>My Calibre</title>
+        <entry>
+          <id>urn:book:1</id>
+          <title>The Pragmatic Programmer</title>
+          <author><name>Andrew Hunt</name></author>
+          <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/download/1.epub"/>
+          <link rel="http://opds-spec.org/image/thumbnail" type="image/jpeg" href="/cover/1.jpg"/>
+        </entry>
+      </feed>`;
+    const mockFetch = async () =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => xml,
+        json: async <T,>() => ({} as T),
+        arrayBuffer: async () => new ArrayBuffer(0),
+      });
+    const opds = new OpdsSource({ baseUrl: 'https://books.example.com/opds', fetcher: mockFetch });
+    const feed = await opds.fetchFeed();
+    expect(feed.title).toBe('My Calibre');
+    expect(feed.entries).toHaveLength(1);
+    expect(feed.entries[0].title).toBe('The Pragmatic Programmer');
+    expect(feed.entries[0].downloads[0]).toMatchObject({
+      format: 'epub',
+      href: 'https://books.example.com/download/1.epub',
+    });
+  });
+});

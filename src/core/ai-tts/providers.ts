@@ -101,6 +101,99 @@ function upgradeAliyunOssHttps(rawUrl: string): string {
   return httpsUrl(u.href, { allowLocalHttp: true }).href;
 }
 
+export interface VisionOcrRequest {
+  profile: ProviderProfile;
+  apiKey: string;
+  imageDataUrl: string;
+  prompt?: string;
+  signal?: AbortSignal;
+  fetcher?: FetcherFn;
+}
+
+/**
+ * Explicit user-triggered multimodal AI OCR / translation for scanned PDF pages.
+ */
+export async function runVisionOcr(req: VisionOcrRequest): Promise<AiAnalysisResult> {
+  const fetcher = req.fetcher || nativeFetch;
+  const { profile, apiKey, imageDataUrl, signal } = req;
+  const prompt =
+    req.prompt?.trim() ||
+    '请准确识别并提取这张扫描页面图片中的全部文字内容，保留原有段落结构；如含公式或表格请用简洁 Markdown 表达，不要添加多余解释。';
+
+  if (!apiKey.trim()) throw new Error('请先配置支持多模态的 AI 供应商 API Key');
+  if (!/^data:image\/(?:png|jpeg|webp);base64,/i.test(imageDataUrl)) {
+    throw new Error('无效的图片数据格式');
+  }
+
+  if (profile.protocol === 'gemini') {
+    const base = httpsUrl(profile.baseUrl || defaultBaseUrlForProtocol('gemini'), {
+      allowLocalHttp: true,
+    })
+      .href.replace(/\/$/, '');
+    const m = /^data:(image\/[a-z+]+);base64,(.+)$/i.exec(imageDataUrl);
+    const mimeType = m?.[1] || 'image/jpeg';
+    const b64 = m?.[2] || '';
+    const url = `${base}/models/${encodeURIComponent(profile.model)}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
+    const res = await fetcher(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: prompt }, { inlineData: { mimeType, data: b64 } }],
+          },
+        ],
+      }),
+      signal,
+    });
+    if (!res.ok) throw new Error(`Gemini Vision OCR 失败 (HTTP ${res.status})`);
+    const data = await res.json<{
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    }>();
+    const text =
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text || '')
+        .join('')
+        .trim() || '';
+    return { text };
+  }
+
+  // OpenAI-compatible & DashScope (qwen-vl-max / qwen-vl-plus / gpt-4o)
+  const base = httpsUrl(profile.baseUrl || defaultBaseUrlForProtocol(profile.protocol), {
+    allowLocalHttp: true,
+  })
+    .href.replace(/\/$/, '');
+  const res = await fetcher(`${base}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey.trim()}`,
+    },
+    body: JSON.stringify({
+      model: profile.model,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: prompt },
+            { type: 'image_url', image_url: { url: imageDataUrl } },
+          ],
+        },
+      ],
+    }),
+    signal,
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`多模态 OCR 请求失败 (HTTP ${res.status})${detail ? `: ${detail.slice(0, 140)}` : ''}`);
+  }
+  const data = await res.json<{
+    choices?: Array<{ message?: { content?: string } }>;
+  }>();
+  return { text: String(data?.choices?.[0]?.message?.content || '').trim() };
+}
+
 export async function runAiAnalysis(req: AiAnalysisRequest): Promise<AiAnalysisResult> {
   const fetcher = req.fetcher || nativeFetch;
   const { profile, apiKey, userPrompt, signal } = req;

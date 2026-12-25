@@ -1,18 +1,22 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
+  CheckSquare,
   FilePlus2,
   FolderOpen,
   Grid2X2,
   Heart,
+  ImagePlus,
   List,
   Search,
   Trash2,
   Cloud,
   Sparkles,
+  Wand2,
 } from 'lucide-react';
 import { useAppStore } from '../stores/app-store';
 import { detectBookFormat, formatBytes } from '../core/crypto';
+import { parseBookMetaFromFileName } from '../core/export/notes-export';
 import { hapticImpact } from '../core/platform/bridge';
 import { t } from '../i18n/themes';
 import type { BookFormat, BookRecord } from '../core/types';
@@ -24,6 +28,7 @@ const FORMAT_BADGE: Record<BookFormat, { label: string; gradient: string }> = {
   txt: { label: 'TXT', gradient: 'from-emerald-600 to-teal-700' },
   mobi: { label: 'MOBI', gradient: 'from-violet-600 to-purple-700' },
   azw3: { label: 'AZW3', gradient: 'from-fuchsia-600 to-purple-800' },
+  cbz: { label: 'CBZ', gradient: 'from-pink-600 to-rose-700' },
 };
 
 export const LibraryPage: React.FC = () => {
@@ -34,6 +39,8 @@ export const LibraryPage: React.FC = () => {
     openDirectBook,
     setOpenBookId,
     toggleFavorite,
+    updateBookMeta,
+    batchUpdateBooks,
     deleteBook,
     showToast,
     setActiveTab,
@@ -41,6 +48,12 @@ export const LibraryPage: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const directInputRef = useRef<HTMLInputElement | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
+  const [coverTargetId, setCoverTargetId] = useState<string | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchCategory, setBatchCategory] = useState('');
+  const [batchTag, setBatchTag] = useState('');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'fav' | BookFormat>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -138,6 +151,20 @@ export const LibraryPage: React.FC = () => {
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            onClick={() => {
+              setBatchMode((v) => !v);
+              setSelectedIds([]);
+            }}
+            className={`p-2 rounded-full border ${
+              batchMode ? 'bg-amber-600 text-white border-amber-600' : 'app-card shadow-xs'
+            }`}
+            aria-label="批量管理"
+            title="批量分类/刮削/换封面"
+          >
+            <CheckSquare className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={() => setViewMode((v) => (v === 'grid' ? 'list' : 'grid'))}
             className="p-2 rounded-full app-card shadow-xs border"
             aria-label="切换视图"
@@ -166,7 +193,7 @@ export const LibraryPage: React.FC = () => {
           <input
             ref={directInputRef}
             type="file"
-            accept=".md,.markdown,.txt,.epub,.mobi,.azw,.azw3,.pdf"
+            accept=".md,.markdown,.txt,.epub,.mobi,.azw,.azw3,.pdf,.cbz"
             className="hidden"
             onChange={(e) => void handleDirectRead(e.target.files)}
           />
@@ -174,9 +201,27 @@ export const LibraryPage: React.FC = () => {
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".md,.markdown,.txt,.epub,.mobi,.azw,.azw3,.pdf"
+            accept=".md,.markdown,.txt,.epub,.mobi,.azw,.azw3,.pdf,.cbz"
             className="hidden"
             onChange={(e) => void handleFilesSelected(e.target.files)}
+          />
+          <input
+            ref={coverInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            className="hidden"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              if (!file || !coverTargetId) return;
+              const reader = new FileReader();
+              reader.onload = () => {
+                updateBookMeta(coverTargetId, { coverDataUrl: String(reader.result || '') });
+                showToast('已更新书籍封面');
+                setCoverTargetId(null);
+              };
+              reader.readAsDataURL(file);
+              e.target.value = '';
+            }}
           />
         </div>
       </header>
@@ -257,6 +302,7 @@ export const LibraryPage: React.FC = () => {
                 { id: 'txt', label: 'TXT' },
                 { id: 'mobi', label: 'MOBI' },
                 { id: 'azw3', label: 'AZW3' },
+                { id: 'cbz', label: 'CBZ 漫画' },
               ] as const
             ).map((chip) => {
               const active = filter === chip.id;
@@ -277,6 +323,95 @@ export const LibraryPage: React.FC = () => {
             })}
           </div>
         </section>
+
+        {/* Batch Management Bar (C3) */}
+        {batchMode && (
+          <section className="p-3.5 rounded-2xl app-card border space-y-2.5 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">
+                批量管理（已选 {selectedIds.length} / {filteredBooks.length} 本）
+              </span>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedIds(
+                      selectedIds.length === filteredBooks.length ? [] : filteredBooks.map((b) => b.id)
+                    )
+                  }
+                  className="px-2.5 py-1 rounded-lg bg-black/5 dark:bg-white/10"
+                >
+                  {selectedIds.length === filteredBooks.length ? '取消全选' : '全选'}
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedIds.length === 0}
+                  onClick={() => {
+                    batchUpdateBooks(selectedIds, (b) => {
+                      const meta = parseBookMetaFromFileName(b.fileName);
+                      return {
+                        title: meta.title || b.title,
+                        author: meta.author || b.author,
+                      };
+                    });
+                    showToast(`已按文件名批量刮削 ${selectedIds.length} 本元数据`);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-600 font-medium flex items-center gap-1 disabled:opacity-40"
+                >
+                  <Wand2 className="w-3 h-3" />
+                  刮削书名/作者
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={batchCategory}
+                onChange={(e) => setBatchCategory(e.target.value)}
+                placeholder="批量设分类"
+                className="flex-1 px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/5 outline-none"
+              />
+              <input
+                type="text"
+                value={batchTag}
+                onChange={(e) => setBatchTag(e.target.value)}
+                placeholder="追加标签"
+                className="flex-1 px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/5 outline-none"
+              />
+              <button
+                type="button"
+                disabled={selectedIds.length === 0 || (!batchCategory.trim() && !batchTag.trim())}
+                onClick={() => {
+                  batchUpdateBooks(selectedIds, (b) => ({
+                    ...(batchCategory.trim() ? { category: batchCategory.trim() } : {}),
+                    ...(batchTag.trim()
+                      ? { tags: Array.from(new Set([...(b.tags || []), batchTag.trim()])).slice(0, 12) }
+                      : {}),
+                  }));
+                  setBatchCategory('');
+                  setBatchTag('');
+                  showToast('已批量更新分类与标签');
+                }}
+                className="px-3 py-1.5 rounded-xl bg-amber-600 text-white font-semibold disabled:opacity-40"
+              >
+                应用
+              </button>
+            </div>
+            {selectedIds.length === 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCoverTargetId(selectedIds[0]);
+                  coverInputRef.current?.click();
+                }}
+                className="w-full py-1.5 rounded-xl bg-black/5 dark:bg-white/10 font-medium flex items-center justify-center gap-1"
+              >
+                <ImagePlus className="w-3.5 h-3.5" />
+                为所选书籍更换自定义封面
+              </button>
+            )}
+          </section>
+        )}
 
         {/* Empty State */}
         {filteredBooks.length === 0 ? (
@@ -313,14 +448,23 @@ export const LibraryPage: React.FC = () => {
             {filteredBooks.map((book) => {
               const badge = FORMAT_BADGE[book.format];
               const pct = Math.round((book.progress?.percent || 0) * 100);
+              const isSelected = selectedIds.includes(book.id);
               return (
                 <article
                   key={book.id}
                   onClick={() => {
                     void hapticImpact('light');
-                    setOpenBookId(book.id);
+                    if (batchMode) {
+                      setSelectedIds((prev) =>
+                        prev.includes(book.id) ? prev.filter((x) => x !== book.id) : [...prev, book.id]
+                      );
+                    } else {
+                      setOpenBookId(book.id);
+                    }
                   }}
-                  className="group flex flex-col cursor-pointer active:scale-95 transition"
+                  className={`group flex flex-col cursor-pointer active:scale-95 transition ${
+                    batchMode && isSelected ? 'ring-2 ring-amber-500 rounded-2xl p-0.5' : ''
+                  }`}
                 >
                   <div className="relative aspect-[3/4.2] rounded-2xl overflow-hidden shadow-md bg-white dark:bg-neutral-800 border border-black/5 dark:border-white/10">
                     {book.coverDataUrl ? (
@@ -374,14 +518,25 @@ export const LibraryPage: React.FC = () => {
             {filteredBooks.map((book) => {
               const badge = FORMAT_BADGE[book.format];
               const pct = Math.round((book.progress?.percent || 0) * 100);
+              const isSelected = selectedIds.includes(book.id);
               return (
                 <article
                   key={book.id}
                   onClick={() => {
                     void hapticImpact('light');
-                    setOpenBookId(book.id);
+                    if (batchMode) {
+                      setSelectedIds((prev) =>
+                        prev.includes(book.id) ? prev.filter((x) => x !== book.id) : [...prev, book.id]
+                      );
+                    } else {
+                      setOpenBookId(book.id);
+                    }
                   }}
-                  className="flex items-center gap-3.5 p-3 rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 shadow-xs cursor-pointer active:scale-[0.99] transition"
+                  className={`flex items-center gap-3.5 p-3 rounded-2xl bg-white dark:bg-neutral-900 border shadow-xs cursor-pointer active:scale-[0.99] transition ${
+                    batchMode && isSelected
+                      ? 'border-amber-500 ring-2 ring-amber-500/30'
+                      : 'border-black/5 dark:border-white/10'
+                  }`}
                 >
                   <div className="w-12 h-16 rounded-xl overflow-hidden shrink-0 shadow-xs">
                     {book.coverDataUrl ? (

@@ -3,7 +3,44 @@ import markedFootnote from 'marked-footnote';
 import DOMPurify from 'dompurify';
 import hljs from 'highlight.js';
 import katex from 'katex';
-import type { BookFormat, ParsedBook, ParsedChapter } from '../types';
+import type {
+  BookFormat,
+  ComicPageItem,
+  ContentCleaningConfig,
+  ParsedBook,
+  ParsedChapter,
+} from '../types';
+import { applyCleaningToHtml, applyCleaningToText } from './content-cleaner';
+
+export interface ParseBookOptions {
+  bookId?: string;
+  cleaning?: ContentCleaningConfig;
+  txtChapterRegex?: string;
+}
+
+export const BUILTIN_TXT_CHAPTER_PRESETS: Array<{ id: string; name: string; pattern: string }> = [
+  {
+    id: 'default',
+    name: '标准中英文章节（第X章/回/节、Chapter X）',
+    pattern:
+      '^\\s*(第[零一二三四五六七八九十百千万0-9]+[章节回卷部集篇讲][^\\n]{0,40}|Chapter\\s+[0-9IVXLC]+[^\\n]{0,48}|序章|楔子|前言|引子|尾声|番外[^\\n]{0,30})\\s*$',
+  },
+  {
+    id: 'numeric',
+    name: '数字编号章节（001 / 1. / 1、）',
+    pattern: '^\\s*(?:[0-9]{1,4}[.、．\\s]+[^\\n]{1,36}|\\d{3,4}\\s+[^\\n]{1,36})\\s*$',
+  },
+  {
+    id: 'bracket',
+    name: '括号/书名号章节（【...】 / 〔...〕）',
+    pattern: '^\\s*(?:【[^】]{1,36}】|〔[^〕]{1,36}〕|\\[[^\\]]{1,36}\\])\\s*$',
+  },
+  {
+    id: 'volume-part',
+    name: '卷/篇/部/正文结构',
+    pattern: '^\\s*(?:卷[零一二三四五六七八九十百千万0-9]+|第[零一二三四五六七八九十百千万0-9]+[卷部篇]|Part\\s+[0-9IVXLC]+)[^\\n]{0,40}\\s*$',
+  },
+];
 
 const markedInstance = new Marked(markedFootnote());
 
@@ -124,8 +161,19 @@ function renderMathInMarkdown(md: string): string {
   return out;
 }
 
-export function parseMarkdownBook(fileName: string, bytes: Uint8Array): ParsedBook {
-  const raw = decodeTextSmart(bytes).replace(/\r\n/g, '\n');
+export function parseMarkdownBook(
+  fileName: string,
+  bytes: Uint8Array,
+  opts?: ParseBookOptions
+): ParsedBook {
+  let raw = decodeTextSmart(bytes).replace(/\r\n?/g, '\n');
+  if (opts?.cleaning) {
+    raw = applyCleaningToText(raw, opts.cleaning, {
+      bookId: opts.bookId,
+      format: 'md',
+      protectMarkdown: true,
+    }).text;
+  }
   const titleFromFile = fileName.replace(/\.(md|markdown)$/i, '');
 
   // Split into chapters by top-level H1/H2 headings (respecting fenced code blocks)
@@ -186,18 +234,55 @@ export function parseMarkdownBook(fileName: string, bytes: Uint8Array): ParsedBo
 const CHAPTER_HEADING_RE =
   /^\s*(第[零一二三四五六七八九十百千万0-9]+[章节回卷部集篇讲][^\n]{0,40}|Chapter\s+[0-9IVXLC]+[^\n]{0,48}|序章|楔子|前言|引子|尾声|番外[^\n]{0,30})\s*$/i;
 
-export function parseTxtBook(fileName: string, bytes: Uint8Array): ParsedBook {
-  const raw = decodeTextSmart(bytes).replace(/\r\n/g, '\n');
+export function compileTxtChapterRegex(customPattern?: string): RegExp {
+  const trimmed = (customPattern || '').trim();
+  if (trimmed && trimmed.length <= 500) {
+    try {
+      return new RegExp(trimmed, 'i');
+    } catch {
+      // fall back to default
+    }
+  }
+  return CHAPTER_HEADING_RE;
+}
+
+export function parseTxtBook(
+  fileName: string,
+  bytes: Uint8Array,
+  opts?: ParseBookOptions
+): ParsedBook {
+  let raw = decodeTextSmart(bytes).replace(/\r\n?/g, '\n');
+  if (opts?.cleaning) {
+    raw = applyCleaningToText(raw, opts.cleaning, {
+      bookId: opts.bookId,
+      format: 'txt',
+    }).text;
+  }
   const titleFromFile = fileName.replace(/\.txt$/i, '');
+  const chapterRe = compileTxtChapterRegex(opts?.txtChapterRegex);
   const lines = raw.split('\n');
 
   const sections: Array<{ title: string; paragraphs: string[] }> = [];
   let current: { title: string; paragraphs: string[] } = { title: '正文', paragraphs: [] };
+  let blankStreak = 0;
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (CHAPTER_HEADING_RE.test(trimmed)) {
+    if (!trimmed) {
+      blankStreak++;
+      // Preserve intentional blank lines (capped at 2 when collapseBlankLines is enabled)
+      const cap = opts?.cleaning?.collapseBlankLines === false ? 6 : 2;
+      if (current.paragraphs.length > 0 && blankStreak <= cap) {
+        current.paragraphs.push('');
+      }
+      continue;
+    }
+    blankStreak = 0;
+    if (chapterRe.test(trimmed)) {
+      // Trim trailing blank markers from previous section
+      while (current.paragraphs.length > 0 && current.paragraphs[current.paragraphs.length - 1] === '') {
+        current.paragraphs.pop();
+      }
       if (current.paragraphs.length > 0) {
         sections.push(current);
       }
@@ -205,6 +290,9 @@ export function parseTxtBook(fileName: string, bytes: Uint8Array): ParsedBook {
     } else {
       current.paragraphs.push(trimmed);
     }
+  }
+  while (current.paragraphs.length > 0 && current.paragraphs[current.paragraphs.length - 1] === '') {
+    current.paragraphs.pop();
   }
   if (current.paragraphs.length > 0 || sections.length === 0) {
     sections.push(current);
@@ -221,7 +309,7 @@ export function parseTxtBook(fileName: string, bytes: Uint8Array): ParsedBook {
       for (const p of sec.paragraphs) {
         buf.push(p);
         accLen += p.length;
-        if (accLen >= 8000) {
+        if (accLen >= 8000 && p !== '') {
           finalSections.push({ title: `第 ${part} 部分`, paragraphs: buf });
           part++;
           accLen = 0;
@@ -235,14 +323,16 @@ export function parseTxtBook(fileName: string, bytes: Uint8Array): ParsedBook {
   }
 
   const chapters: ParsedChapter[] = finalSections.map((sec, idx) => {
-    const html = sec.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('');
+    const html = sec.paragraphs
+      .map((p) => (p === '' ? '<p class="blank-line" aria-hidden="true"></p>' : `<p>${escapeHtml(p)}</p>`))
+      .join('');
     return {
       index: idx,
       id: `txt-ch-${idx}`,
       title: sec.title,
       level: 1,
       html,
-      text: sec.paragraphs.join('\n'),
+      text: sec.paragraphs.filter(Boolean).join('\n'),
     };
   });
 
@@ -288,7 +378,8 @@ async function parseFoliateBook(
   format: 'epub' | 'mobi' | 'azw3',
   fileName: string,
   bytes: Uint8Array,
-  onProgress?: ParseProgressCallback
+  onProgress?: ParseProgressCallback,
+  opts?: ParseBookOptions
 ): Promise<ParsedBook> {
   const titleFallback = fileName.replace(/\.(epub|mobi|azw3|azw)$/i, '');
   const copy = new Uint8Array(bytes.byteLength);
@@ -449,8 +540,18 @@ async function parseFoliateBook(
         plainText = '';
       }
 
-      const cleanHtml = sanitizePublicationHtml(rawHtml);
-      const cleanText = plainText.replace(/\s+/g, ' ').trim();
+      let cleanHtml = sanitizePublicationHtml(rawHtml);
+      let cleanText = plainText.replace(/\s+/g, ' ').trim();
+      if (opts?.cleaning) {
+        cleanHtml = applyCleaningToHtml(cleanHtml, opts.cleaning, {
+          bookId: opts.bookId,
+          format,
+        }).html;
+        cleanText = applyCleaningToText(cleanText, opts.cleaning, {
+          bookId: opts.bookId,
+          format,
+        }).text;
+      }
       const firstHeading =
         typeof DOMParser !== 'undefined'
           ? new DOMParser()
@@ -524,21 +625,126 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
-export async function parseBook(
-  format: BookFormat,
+const COMIC_IMAGE_MIME: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+};
+
+export async function parseCbzBook(
   fileName: string,
   bytes: Uint8Array,
   onProgress?: ParseProgressCallback
 ): Promise<ParsedBook> {
+  const titleFallback = fileName.replace(/\.cbz$/i, '');
+  try {
+    onProgress?.('正在解析漫画压缩包...', 30);
+    const base = new URL('./vendor/foliate/', window.location.href).href;
+    const zipMod = await import(/* @vite-ignore */ `${base}vendor/zip.js`);
+    if (typeof zipMod.configure === 'function') {
+      zipMod.configure({ useWebWorkers: false });
+    }
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const reader = new zipMod.ZipReader(new zipMod.BlobReader(new Blob([copy])), {
+      useWebWorkers: false,
+    });
+    const entries = (await reader.getEntries()) as Array<{
+      filename: string;
+      directory?: boolean;
+      getData: (writer: unknown, opts?: unknown) => Promise<Blob>;
+    }>;
+
+    const imageEntries = entries
+      .filter((e) => {
+        if (e.directory || e.filename.startsWith('__MACOSX/')) return false;
+        const ext = e.filename.split('.').pop()?.toLowerCase() || '';
+        return Boolean(COMIC_IMAGE_MIME[ext]);
+      })
+      .sort((a, b) =>
+        a.filename.localeCompare(b.filename, undefined, { numeric: true, sensitivity: 'base' })
+      );
+
+    const cache = new Map<number, string>();
+    const comicPages: ComicPageItem[] = imageEntries.map((entry, idx) => {
+      const ext = entry.filename.split('.').pop()?.toLowerCase() || 'jpeg';
+      const mimeType = COMIC_IMAGE_MIME[ext] || 'image/jpeg';
+      return {
+        index: idx,
+        name: entry.filename,
+        mimeType,
+        loadDataUrl: async () => {
+          const hit = cache.get(idx);
+          if (hit) return hit;
+          const blob = await entry.getData(new zipMod.BlobWriter(mimeType), { useWebWorkers: false });
+          const url = await blobToDataUrl(blob);
+          cache.set(idx, url);
+          return url;
+        },
+      };
+    });
+
+    let coverDataUrl: string | undefined;
+    if (comicPages[0]?.loadDataUrl) {
+      coverDataUrl = await comicPages[0].loadDataUrl().catch(() => undefined);
+    }
+
+    onProgress?.('解析完成', 100);
+    return {
+      format: 'cbz',
+      title: titleFallback,
+      author: '',
+      coverDataUrl,
+      chapters: comicPages.map((p) => ({
+        index: p.index,
+        id: `cbz-p-${p.index}`,
+        title: `第 ${p.index + 1} 页`,
+        level: 1,
+        text: '',
+      })),
+      comicPages,
+      rawBytes: bytes,
+    };
+  } catch (err) {
+    return {
+      format: 'cbz',
+      title: titleFallback,
+      author: '',
+      chapters: [
+        {
+          index: 0,
+          id: 'cbz-err',
+          title: titleFallback,
+          level: 1,
+          html: `<p>解析 CBZ 漫画失败：${escapeHtml(err instanceof Error ? err.message : String(err))}</p>`,
+          text: '',
+        },
+      ],
+      comicPages: [],
+      rawBytes: bytes,
+    };
+  }
+}
+
+export async function parseBook(
+  format: BookFormat,
+  fileName: string,
+  bytes: Uint8Array,
+  onProgress?: ParseProgressCallback,
+  opts?: ParseBookOptions
+): Promise<ParsedBook> {
   if (format === 'md') {
     onProgress?.('正在解析 Markdown 与数学公式...', 50);
-    const res = parseMarkdownBook(fileName, bytes);
+    const res = parseMarkdownBook(fileName, bytes, opts);
     onProgress?.('解析完成', 100);
     return res;
   }
   if (format === 'txt') {
     onProgress?.('正在智能识别编码与章节...', 50);
-    const res = parseTxtBook(fileName, bytes);
+    const res = parseTxtBook(fileName, bytes, opts);
     onProgress?.('解析完成', 100);
     return res;
   }
@@ -552,5 +758,8 @@ export async function parseBook(
       pdfBytes: bytes,
     };
   }
-  return parseFoliateBook(format, fileName, bytes, onProgress);
+  if (format === 'cbz') {
+    return parseCbzBook(fileName, bytes, onProgress);
+  }
+  return parseFoliateBook(format, fileName, bytes, onProgress, opts);
 }
