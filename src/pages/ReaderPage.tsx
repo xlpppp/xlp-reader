@@ -10,6 +10,8 @@ import {
   Languages,
   List,
   MessageSquareText,
+  Pause,
+  Play,
   Search,
   Send,
   Sparkles,
@@ -34,7 +36,7 @@ import { FONT_OPTIONS, READER_THEMES } from '../i18n/themes';
 import { PdfReaderView } from '../components/PdfReaderView';
 import { ComicReaderView } from '../components/ComicReaderView';
 import { hapticImpact } from '../core/platform/bridge';
-import type { ParsedBook, ReaderThemeId } from '../core/types';
+import type { MarkdownStyleId, PageTransitionId, ParsedBook, ReaderThemeId } from '../core/types';
 
 export const ReaderPage: React.FC = () => {
   const {
@@ -44,6 +46,7 @@ export const ReaderPage: React.FC = () => {
     bookmarks,
     annotations,
     typography,
+    markdownTypography,
     presets,
     providers,
     sources,
@@ -53,6 +56,7 @@ export const ReaderPage: React.FC = () => {
     customFonts,
     setOpenBookId,
     openDirectBook,
+    setLastReadingSession,
     saveDirectBookToLibrary,
     getBookBytes,
     getSourceSecret,
@@ -66,6 +70,7 @@ export const ReaderPage: React.FC = () => {
     removeVocabularyItem,
     recordReadingSeconds,
     updateTypography,
+    updateMarkdownTypography,
     updateCleaningConfig,
     applyPreset,
     getProviderSecret,
@@ -90,6 +95,9 @@ export const ReaderPage: React.FC = () => {
   const [pageIdx, setPageIdx] = useState(0);
   const [totalChapterPages, setTotalChapterPages] = useState(1);
   const [pendingLastPage, setPendingLastPage] = useState(false);
+  const [pageTurnDir, setPageTurnDir] = useState<'next' | 'prev'>('next');
+  const [pageTurnSeq, setPageTurnSeq] = useState(0);
+  const [autoPlayActive, setAutoPlayActive] = useState(false);
 
   const [showChrome, setShowChrome] = useState(false);
   const [drawer, setDrawer] = useState<null | 'toc' | 'theme' | 'ai' | 'search'>(null);
@@ -139,6 +147,19 @@ export const ReaderPage: React.FC = () => {
     return () => clearInterval(timer);
   }, [book?.id, directBook?.fileName, recordReadingSeconds]);
 
+  const isMarkdown = activeFormat === 'md';
+  const effectiveFontSize = isMarkdown ? markdownTypography.fontSize : activeTypography.fontSize;
+  const effectiveLineHeight = isMarkdown
+    ? markdownTypography.lineHeight
+    : activeTypography.lineHeight;
+  const effectiveCodeFontSize = Math.max(
+    10,
+    markdownTypography.fontSize + (markdownTypography.codeFontSizeOffset ?? -2)
+  );
+  const pageTransition: PageTransitionId = activeTypography.pageTransition || 'slide';
+  const autoTurnIntervalSec = activeTypography.autoTurnIntervalSec ?? 8;
+  const autoScrollSpeed = activeTypography.autoScrollSpeed ?? 36;
+
   const isLandscape = vpSize.w > vpSize.h && vpSize.w >= 560;
   const isDualPage =
     activeTypography.readingMode === 'paginated' &&
@@ -147,10 +168,14 @@ export const ReaderPage: React.FC = () => {
 
   const padLeft = isLandscape
     ? activeTypography.landscapeMarginLeft ?? 56
-    : activeTypography.marginHorizontal;
+    : isMarkdown
+      ? markdownTypography.paddingHorizontal
+      : activeTypography.marginHorizontal;
   const padRight = isLandscape
     ? activeTypography.landscapeMarginRight ?? 32
-    : activeTypography.marginHorizontal;
+    : isMarkdown
+      ? markdownTypography.paddingHorizontal
+      : activeTypography.marginHorizontal;
 
   const bookBookmarks = useMemo(
     () => (book ? bookmarks.filter((b) => b.bookId === book.id) : []),
@@ -213,9 +238,10 @@ export const ReaderPage: React.FC = () => {
         if (cancelled) return;
         setParsed(p);
 
-        // Lazily backfill metadata & cover extracted from large books on first open
+        // Lazily backfill metadata & cover extracted from large/restored books on first open
         if (book && (p.coverDataUrl || p.author || (p.title && p.title !== book.title))) {
-          const patch: Partial<Pick<typeof book, 'title' | 'author'>> = {};
+          const patch: Partial<Pick<typeof book, 'title' | 'author' | 'coverDataUrl'>> = {};
+          if (p.coverDataUrl && !book.coverDataUrl) patch.coverDataUrl = p.coverDataUrl;
           if (p.author && !book.author) patch.author = p.author;
           if (p.title && book.title === book.fileName.replace(/\.[^.]+$/, '')) patch.title = p.title;
           if (Object.keys(patch).length > 0) {
@@ -341,8 +367,12 @@ export const ReaderPage: React.FC = () => {
     parsed,
     chapterIdx,
     activeTypography.readingMode,
-    activeTypography.fontSize,
-    activeTypography.lineHeight,
+    effectiveFontSize,
+    effectiveLineHeight,
+    effectiveCodeFontSize,
+    markdownTypography.style,
+    markdownTypography.paddingHorizontal,
+    markdownTypography.codeWrap,
     activeTypography.marginHorizontal,
     activeTypography.landscapeMarginLeft,
     activeTypography.landscapeMarginRight,
@@ -371,6 +401,77 @@ export const ReaderPage: React.FC = () => {
     });
   }, [chapterIdx, parsed, activeTypography.readingMode]);
 
+  // Auto-turn (paginated) & Auto-scroll (scroll mode)
+  useEffect(() => {
+    if (!autoPlayActive || !parsed || parsed.format === 'pdf' || parsed.format === 'cbz') return;
+
+    if (activeTypography.readingMode === 'paginated') {
+      const intervalMs = Math.max(2000, Math.min(60000, autoTurnIntervalSec * 1000));
+      const id = setInterval(() => {
+        if (pageIdx < totalChapterPages - 1) {
+          const next = pageIdx + 1;
+          setPageTurnDir('next');
+          setPageTurnSeq((s) => s + 1);
+          setPageIdx(next);
+          saveChapterProgress(chapterIdx, (next + 1) / Math.max(1, totalChapterPages));
+        } else if (chapterIdx < totalChapters - 1) {
+          setPageTurnDir('next');
+          setPageTurnSeq((s) => s + 1);
+          setChapterIdx((c) => Math.min(c + 1, totalChapters - 1));
+          setPageIdx(0);
+          saveChapterProgress(Math.min(chapterIdx + 1, totalChapters - 1), 0);
+        } else {
+          setAutoPlayActive(false);
+          showToast('已自动翻至全书末尾');
+        }
+      }, intervalMs);
+      return () => clearInterval(id);
+    }
+
+    // Smooth auto-scroll in scroll mode
+    let rafId = 0;
+    let lastTs = performance.now();
+    let carry = 0;
+    const step = (now: number) => {
+      const dt = Math.min(100, Math.max(0, now - lastTs));
+      lastTs = now;
+      const scroller = scrollContainerRef.current;
+      if (scroller) {
+        const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+        if (scroller.scrollTop < maxScroll - 2) {
+          carry += (autoScrollSpeed * dt) / 1000;
+          if (carry >= 1) {
+            const delta = Math.floor(carry);
+            carry -= delta;
+            scroller.scrollTop += delta;
+          }
+        } else if (chapterIdx < totalChapters - 1) {
+          setChapterIdx((c) => Math.min(c + 1, totalChapters - 1));
+          scroller.scrollTop = 0;
+        } else {
+          setAutoPlayActive(false);
+          showToast('已自动滚动至全书末尾');
+          return;
+        }
+      }
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    autoPlayActive,
+    activeTypography.readingMode,
+    autoTurnIntervalSec,
+    autoScrollSpeed,
+    pageIdx,
+    totalChapterPages,
+    chapterIdx,
+    totalChapters,
+    parsed,
+    saveChapterProgress,
+    showToast,
+  ]);
+
   if (!book && !directBook) return null;
 
   const closeReader = () => {
@@ -395,10 +496,14 @@ export const ReaderPage: React.FC = () => {
     if (activeTypography.readingMode === 'paginated') {
       if (pageIdx > 0) {
         const next = pageIdx - 1;
+        setPageTurnDir('prev');
+        setPageTurnSeq((s) => s + 1);
         setPageIdx(next);
         saveChapterProgress(chapterIdx, next / Math.max(1, totalChapterPages));
         void hapticImpact('light');
       } else if (chapterIdx > 0) {
+        setPageTurnDir('prev');
+        setPageTurnSeq((s) => s + 1);
         goToChapter(chapterIdx - 1, true);
       } else {
         showToast('已经是第一页');
@@ -417,10 +522,14 @@ export const ReaderPage: React.FC = () => {
     if (activeTypography.readingMode === 'paginated') {
       if (pageIdx < totalChapterPages - 1) {
         const next = pageIdx + 1;
+        setPageTurnDir('next');
+        setPageTurnSeq((s) => s + 1);
         setPageIdx(next);
         saveChapterProgress(chapterIdx, (next + 1) / Math.max(1, totalChapterPages));
         void hapticImpact('light');
       } else if (chapterIdx < totalChapters - 1) {
+        setPageTurnDir('next');
+        setPageTurnSeq((s) => s + 1);
         goToChapter(chapterIdx + 1, false);
       } else {
         showToast('已读至全书末尾');
@@ -538,6 +647,7 @@ export const ReaderPage: React.FC = () => {
       0
     );
     setAudioPlaying(true);
+    setLastReadingSession(book?.id || null, book ? null : directBook);
     closeReader();
     setActiveTab('audio');
     showToast(`已载入《${currentChapter.title}》共 ${segments.length} 段语音`);
@@ -759,8 +869,31 @@ export const ReaderPage: React.FC = () => {
 
           <div
             ref={paginatedContentRef}
-            className={`reader-prose h-full transition-transform duration-200 ease-out ${
-              activeTypography.textIndent ? 'indent-paragraphs' : ''
+            key={
+              pageTransition === 'fade' || pageTransition === 'curl' || pageTransition === 'flip'
+                ? `pt-${pageTurnSeq}`
+                : undefined
+            }
+            className={`reader-prose h-full ${
+              pageTransition === 'slide'
+                ? 'transition-transform duration-300 ease-out'
+                : pageTransition === 'fade'
+                  ? 'page-anim-fade'
+                  : pageTransition === 'curl'
+                    ? pageTurnDir === 'next'
+                      ? 'page-anim-curl-next'
+                      : 'page-anim-curl-prev'
+                    : pageTransition === 'flip'
+                      ? pageTurnDir === 'next'
+                        ? 'page-anim-flip-next'
+                        : 'page-anim-flip-prev'
+                      : ''
+            } ${activeTypography.textIndent && !isMarkdown ? 'indent-paragraphs' : ''} ${
+              isMarkdown
+                ? `md-prose md-style-${markdownTypography.style} ${
+                    markdownTypography.codeWrap ? 'md-code-wrap' : ''
+                  }`
+                : ''
             }`}
             style={
               {
@@ -775,9 +908,10 @@ export const ReaderPage: React.FC = () => {
                 paddingTop: '12px',
                 paddingBottom: '18px',
                 fontFamily: fontCss,
-                fontSize: `${activeTypography.fontSize}px`,
-                lineHeight: activeTypography.lineHeight,
+                fontSize: `${effectiveFontSize}px`,
+                lineHeight: effectiveLineHeight,
                 '--reader-para-spacing': `${activeTypography.paragraphSpacing}px`,
+                '--md-code-font-size': `${effectiveCodeFontSize}px`,
                 transform: `translate3d(-${pageIdx * vpSize.w}px, 0, 0)`,
               } as React.CSSProperties
             }
@@ -798,15 +932,24 @@ export const ReaderPage: React.FC = () => {
           className="flex-1 overflow-y-auto pt-4 pb-16"
         >
           <article
-            className={`reader-prose mx-auto max-w-2xl ${activeTypography.textIndent ? 'indent-paragraphs' : ''}`}
+            className={`reader-prose mx-auto ${isMarkdown ? 'max-w-3xl' : 'max-w-2xl'} ${
+              activeTypography.textIndent && !isMarkdown ? 'indent-paragraphs' : ''
+            } ${
+              isMarkdown
+                ? `md-prose md-style-${markdownTypography.style} ${
+                    markdownTypography.codeWrap ? 'md-code-wrap' : ''
+                  }`
+                : ''
+            }`}
             style={
               {
                 fontFamily: fontCss,
-                fontSize: `${activeTypography.fontSize}px`,
-                lineHeight: activeTypography.lineHeight,
+                fontSize: `${effectiveFontSize}px`,
+                lineHeight: effectiveLineHeight,
                 paddingLeft: `${padLeft}px`,
                 paddingRight: `${padRight}px`,
                 '--reader-para-spacing': `${activeTypography.paragraphSpacing}px`,
+                '--md-code-font-size': `${effectiveCodeFontSize}px`,
               } as React.CSSProperties
             }
           >
@@ -817,6 +960,22 @@ export const ReaderPage: React.FC = () => {
             )}
           </article>
         </div>
+      )}
+
+      {/* Floating Auto-Scroll / Auto-Turn Status Pill */}
+      {autoPlayActive && !showChrome && (
+        <button
+          type="button"
+          onClick={() => setAutoPlayActive(false)}
+          className="fixed right-4 bottom-8 z-30 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-600/90 text-white text-[11px] font-semibold shadow-lg backdrop-blur-md active:scale-95 transition"
+        >
+          <Pause className="w-3.5 h-3.5" />
+          <span>
+            {activeTypography.readingMode === 'paginated'
+              ? `自动翻页 ${autoTurnIntervalSec}s`
+              : `自动滚动 ${autoScrollSpeed}`}
+          </span>
+        </button>
       )}
 
       {/* Selection Floating Action Pill */}
@@ -950,7 +1109,7 @@ export const ReaderPage: React.FC = () => {
               </span>
             </div>
           )}
-          <div className="grid grid-cols-4 gap-1 text-center">
+          <div className="grid grid-cols-5 gap-1 text-center">
             <button
               type="button"
               onClick={() => setDrawer(drawer === 'toc' ? null : 'toc')}
@@ -966,6 +1125,27 @@ export const ReaderPage: React.FC = () => {
             >
               <Type className="w-5 h-5" />
               <span>排版</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !autoPlayActive;
+                setAutoPlayActive(next);
+                if (next) setShowChrome(false);
+                showToast(
+                  next
+                    ? activeTypography.readingMode === 'paginated'
+                      ? `已开启自动翻页（每 ${autoTurnIntervalSec} 秒）`
+                      : `已开启自动滚动（速度 ${autoScrollSpeed}）`
+                    : '已停止自动阅读'
+                );
+              }}
+              className={`flex flex-col items-center py-1.5 gap-1 text-[11px] ${
+                autoPlayActive ? 'text-amber-600 font-semibold' : ''
+              }`}
+            >
+              {autoPlayActive ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
+              <span>{autoPlayActive ? '停止' : '自动'}</span>
             </button>
             <button
               type="button"
@@ -1237,6 +1417,195 @@ export const ReaderPage: React.FC = () => {
               </button>
             ))}
           </div>
+
+          {/* Page Turn Transition Animations (paginated mode) */}
+          {activeTypography.readingMode === 'paginated' && (
+            <div className="space-y-1.5 text-xs">
+              <div className="text-[11px] opacity-65">翻页切换动画</div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {(
+                  [
+                    ['slide', '滑动'],
+                    ['fade', '淡入'],
+                    ['curl', '覆盖'],
+                    ['flip', '3D翻折'],
+                    ['none', '无动画'],
+                  ] as Array<[PageTransitionId, string]>
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => updateTypography({ pageTransition: id })}
+                    className={`py-1.5 rounded-xl border text-[11px] font-medium ${
+                      pageTransition === id
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-600 font-semibold'
+                        : ''
+                    }`}
+                    style={{ borderColor: pageTransition === id ? undefined : theme.border }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Auto-Turn / Auto-Scroll Interval & Speed */}
+          <div className="p-3 rounded-2xl bg-black/5 dark:bg-white/5 space-y-2 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">
+                {activeTypography.readingMode === 'paginated'
+                  ? `自动翻页间隔 (${autoTurnIntervalSec} 秒)`
+                  : `自动滚动速度 (${autoScrollSpeed} px/s)`}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !autoPlayActive;
+                  setAutoPlayActive(next);
+                  if (next) {
+                    setDrawer(null);
+                    setShowChrome(false);
+                  }
+                }}
+                className={`px-3 py-1 rounded-full text-[11px] font-semibold ${
+                  autoPlayActive ? 'bg-rose-600 text-white' : 'bg-amber-600 text-white'
+                }`}
+              >
+                {autoPlayActive ? '停止自动阅读' : '立即开始'}
+              </button>
+            </div>
+            {activeTypography.readingMode === 'paginated' ? (
+              <input
+                type="range"
+                min={2}
+                max={60}
+                step={1}
+                value={autoTurnIntervalSec}
+                onChange={(e) => updateTypography({ autoTurnIntervalSec: Number(e.target.value) })}
+                className="w-full accent-amber-600"
+              />
+            ) : (
+              <input
+                type="range"
+                min={12}
+                max={120}
+                step={4}
+                value={autoScrollSpeed}
+                onChange={(e) => updateTypography({ autoScrollSpeed: Number(e.target.value) })}
+                className="w-full accent-amber-600"
+              />
+            )}
+          </div>
+
+          {/* Independent Markdown Reader Typography & Style */}
+          {isMarkdown && (
+            <div className="p-3.5 rounded-2xl border border-amber-500/35 bg-amber-500/5 space-y-2.5 text-xs">
+              <div className="font-bold text-amber-600">Markdown 独立排版与风格</div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {(
+                  [
+                    ['github', 'GitHub'],
+                    ['academic', '学术'],
+                    ['editorial', '杂志'],
+                    ['notion', 'Notion'],
+                    ['minimal', '极简'],
+                  ] as Array<[MarkdownStyleId, string]>
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => updateMarkdownTypography({ style: id })}
+                    className={`py-1.5 rounded-xl border text-[11px] ${
+                      markdownTypography.style === id
+                        ? 'border-amber-500 bg-amber-600 text-white font-semibold'
+                        : ''
+                    }`}
+                    style={{
+                      borderColor: markdownTypography.style === id ? undefined : theme.border,
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center justify-between">
+                <span>MD 字号 ({markdownTypography.fontSize}px)</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateMarkdownTypography({
+                        fontSize: Math.max(12, markdownTypography.fontSize - 1),
+                      })
+                    }
+                    className="px-3 py-1 rounded-xl border font-semibold"
+                    style={{ borderColor: theme.border }}
+                  >
+                    A-
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateMarkdownTypography({
+                        fontSize: Math.min(26, markdownTypography.fontSize + 1),
+                      })
+                    }
+                    className="px-3 py-1 rounded-xl border font-semibold"
+                    style={{ borderColor: theme.border }}
+                  >
+                    A+
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>代码字号 ({effectiveCodeFontSize}px，偏移 {markdownTypography.codeFontSizeOffset}px)</span>
+                <div className="flex items-center gap-1">
+                  {[-4, -3, -2, -1, 0].map((off) => (
+                    <button
+                      key={off}
+                      type="button"
+                      onClick={() => updateMarkdownTypography({ codeFontSizeOffset: off })}
+                      className={`px-2 py-1 rounded-lg border text-[11px] ${
+                        markdownTypography.codeFontSizeOffset === off
+                          ? 'border-amber-500 bg-amber-500/20 font-semibold'
+                          : ''
+                      }`}
+                      style={{
+                        borderColor:
+                          markdownTypography.codeFontSizeOffset === off ? undefined : theme.border,
+                      }}
+                    >
+                      {off === 0 ? '同正文' : `${off}`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>MD 页边距 ({markdownTypography.paddingHorizontal}px)</span>
+                <input
+                  type="range"
+                  min={8}
+                  max={36}
+                  step={2}
+                  value={markdownTypography.paddingHorizontal}
+                  onChange={(e) =>
+                    updateMarkdownTypography({ paddingHorizontal: Number(e.target.value) })
+                  }
+                  className="w-36 accent-amber-600"
+                />
+              </div>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={markdownTypography.codeWrap}
+                  onChange={(e) => updateMarkdownTypography({ codeWrap: e.target.checked })}
+                  className="accent-amber-600"
+                />
+                代码块自动换行（增加移动端可读面积）
+              </label>
+            </div>
+          )}
 
           {/* 6 Theme Swatches */}
           <div className="grid grid-cols-6 gap-2">

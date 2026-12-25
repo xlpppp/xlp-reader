@@ -370,6 +370,55 @@ function flattenToc(items: FoliateTocItem[] | undefined, level = 1): Array<{ lab
   return out;
 }
 
+export async function extractEpubCoverDataUrl(
+  fileName: string,
+  bytes: Uint8Array
+): Promise<string | undefined> {
+  if (typeof window === 'undefined' || !bytes || bytes.byteLength < 64) return undefined;
+  try {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const file = new File([copy], fileName);
+    const base = new URL('./vendor/foliate/', window.location.href).href;
+    const [{ EPUB }, zipMod] = await Promise.all([
+      import(/* @vite-ignore */ `${base}epub.js`),
+      import(/* @vite-ignore */ `${base}vendor/zip.js`),
+    ]);
+    if (typeof zipMod.configure === 'function') {
+      zipMod.configure({ useWebWorkers: false });
+    }
+    const reader = new zipMod.ZipReader(new zipMod.BlobReader(file), { useWebWorkers: false });
+    const entries = await reader.getEntries();
+    const map = new Map<
+      string,
+      { getData: (w: unknown, opts?: unknown) => Promise<unknown>; uncompressedSize?: number }
+    >();
+    for (const entry of entries) map.set(entry.filename, entry);
+    const loader = {
+      entries,
+      loadText: async (name: string) => {
+        const e = map.get(name);
+        if (!e) return null;
+        return (await e.getData(new zipMod.TextWriter(), { useWebWorkers: false })) as string;
+      },
+      loadBlob: async (name: string, type?: string) => {
+        const e = map.get(name);
+        if (!e) return null;
+        return (await e.getData(new zipMod.BlobWriter(type), { useWebWorkers: false })) as Blob;
+      },
+      getSize: (name: string) => map.get(name)?.uncompressedSize ?? 0,
+    };
+    const book = (await new EPUB(loader).init()) as { getCover?: () => Promise<Blob | null> };
+    if (typeof book.getCover === 'function') {
+      const blob = await book.getCover();
+      if (blob) return await blobToDataUrl(blob);
+    }
+  } catch {
+    // ignore invalid or DRM epub cover extraction errors
+  }
+  return undefined;
+}
+
 /**
  * Parse EPUB / MOBI / AZW3 using bundled Foliate-js with LAZY per-chapter loading
  * so even 500-chapter EPUB books open in milliseconds instead of decoding every chapter upfront.

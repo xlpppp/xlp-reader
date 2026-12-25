@@ -22,6 +22,30 @@ export type ReaderThemeId =
 
 export type ReadingMode = 'paginated' | 'scroll';
 
+export type PageTransitionId = 'slide' | 'fade' | 'curl' | 'flip' | 'none';
+
+export type MarkdownStyleId = 'github' | 'academic' | 'editorial' | 'notion' | 'minimal';
+
+export type LibrarySortField =
+  | 'lastOpenedAt'
+  | 'fileName'
+  | 'title'
+  | 'readCount'
+  | 'addedAt'
+  | 'size'
+  | 'progress';
+
+export type LibrarySortOrder = 'desc' | 'asc';
+
+export interface MarkdownTypographySettings {
+  style: MarkdownStyleId;
+  fontSize: number; // 12 - 26 px
+  codeFontSizeOffset: number; // -4 to 0 px (default -2)
+  lineHeight: number; // 1.35 - 2.2
+  paddingHorizontal: number; // 8 - 36 px
+  codeWrap: boolean;
+}
+
 export interface ReadingProgress {
   chapterIndex: number;
   chapterFraction: number;
@@ -52,6 +76,7 @@ export interface BookRecord {
   size: number;
   addedAt: string;
   lastOpenedAt?: string;
+  readCount?: number;
   favorite: boolean;
   category: string;
   tags: string[];
@@ -102,6 +127,9 @@ export interface TypographySettings {
   textIndent: boolean;
   tapToTurn: boolean;
   landscapeDualPage: boolean;
+  pageTransition?: PageTransitionId;
+  autoTurnIntervalSec?: number; // 2 - 60 s
+  autoScrollSpeed?: number; // 12 - 120 px/s
 }
 
 export interface TypographyPreset {

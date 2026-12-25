@@ -10,7 +10,7 @@ import {
   writeKv,
   writeSecret,
 } from '../core/platform/bridge';
-import { parseBook } from '../core/engines/book-parser';
+import { extractEpubCoverDataUrl, parseBook } from '../core/engines/book-parser';
 import { DEFAULT_CLEANING_CONFIG } from '../core/engines/content-cleaner';
 import {
   fetchRuleSubscription,
@@ -21,7 +21,7 @@ import {
   mergeRestoredSnapshot,
   type RestoreSelection,
 } from '../core/sync/sync-engine';
-import { DEFAULT_PRESETS, DEFAULT_TYPOGRAPHY } from '../i18n/themes';
+import { DEFAULT_MARKDOWN_TYPOGRAPHY, DEFAULT_PRESETS, DEFAULT_TYPOGRAPHY } from '../i18n/themes';
 import type {
   AnnotationRecord,
   AppSkinId,
@@ -35,7 +35,10 @@ import type {
   ContentCleaningConfig,
   CustomFontRecord,
   DirectBookSession,
+  LibrarySortField,
+  LibrarySortOrder,
   Locale,
+  MarkdownTypographySettings,
   ProviderProfile,
   ReadingProgress,
   ReadingStatsState,
@@ -61,6 +64,10 @@ interface PersistedData {
   bookmarks: BookmarkRecord[];
   annotations: AnnotationRecord[];
   typography: TypographySettings;
+  markdownTypography: MarkdownTypographySettings;
+  recentReadingLimit: number;
+  librarySortField: LibrarySortField;
+  librarySortOrder: LibrarySortOrder;
   presets: TypographyPreset[];
   sources: SourceProfile[];
   providers: ProviderProfile[];
@@ -140,6 +147,8 @@ export interface AppStoreState extends PersistedData {
   activeTab: 'library' | 'sources' | 'audio' | 'settings';
   openBookId: string | null;
   directBook: DirectBookSession | null;
+  lastReadingBookId: string | null;
+  lastDirectBook: DirectBookSession | null;
   isLocked: boolean;
   toastMessage: string | null;
 
@@ -155,13 +164,18 @@ export interface AppStoreState extends PersistedData {
   setActiveTab(tab: 'library' | 'sources' | 'audio' | 'settings'): void;
   setOpenBookId(id: string | null): void;
   openDirectBook(session: DirectBookSession | null): void;
+  setLastReadingSession(bookId: string | null, direct?: DirectBookSession | null): void;
+  returnToTextReading(): void;
   saveDirectBookToLibrary(): Promise<BookRecord | null>;
   showToast(msg: string): void;
   setLocale(locale: Locale): void;
   setAppTheme(mode: AppThemeMode): void;
   setAppSkin(skin: AppSkinId): void;
+  setRecentReadingLimit(limit: number): void;
+  setLibrarySort(field: LibrarySortField, order: LibrarySortOrder): void;
   updateSecurityConfig(patch: Partial<SecurityConfig>): void;
   setLocked(locked: boolean): void;
+  hydrateMissingEpubCovers(): Promise<void>;
 
   // Books
   importBookBytes(
@@ -224,12 +238,14 @@ export interface AppStoreState extends PersistedData {
 
   // Typography
   updateTypography(patch: Partial<TypographySettings>): void;
+  updateMarkdownTypography(patch: Partial<MarkdownTypographySettings>): void;
   applyPreset(presetId: string): void;
   savePreset(presetId: string, name: string): void;
 
   // Sources & Providers
   saveSource(profile: SourceProfile, secret?: string): Promise<void>;
   deleteSource(id: string): Promise<void>;
+  reorderSources(fromIndex: number, toIndex: number): void;
   toggleFavoriteDir(sourceId: string, dirPath: string): void;
   saveProvider(profile: ProviderProfile, secret?: string): Promise<void>;
   deleteProvider(id: string): Promise<void>;
@@ -282,6 +298,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   bookmarks: [],
   annotations: [],
   typography: { ...DEFAULT_TYPOGRAPHY },
+  markdownTypography: { ...DEFAULT_MARKDOWN_TYPOGRAPHY },
+  recentReadingLimit: 5,
+  librarySortField: 'lastOpenedAt',
+  librarySortOrder: 'desc',
   presets: [...DEFAULT_PRESETS],
   sources: [],
   providers: [],
@@ -303,6 +323,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   activeTab: 'library',
   openBookId: null,
   directBook: null,
+  lastReadingBookId: null,
+  lastDirectBook: null,
   isLocked: false,
   toastMessage: null,
 
@@ -328,6 +350,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
           annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
           typography: { ...DEFAULT_TYPOGRAPHY, ...(parsed.typography || {}) },
+          markdownTypography: {
+            ...DEFAULT_MARKDOWN_TYPOGRAPHY,
+            ...(parsed.markdownTypography || {}),
+          },
+          recentReadingLimit: Math.max(
+            1,
+            Math.min(10, Number(parsed.recentReadingLimit) || 5)
+          ),
+          librarySortField: parsed.librarySortField || 'lastOpenedAt',
+          librarySortOrder: parsed.librarySortOrder === 'asc' ? 'asc' : 'desc',
           presets: Array.isArray(parsed.presets) && parsed.presets.length ? parsed.presets : [...DEFAULT_PRESETS],
           sources: Array.isArray(parsed.sources) ? parsed.sources : [],
           providers: Array.isArray(parsed.providers) ? parsed.providers : [],
@@ -362,6 +394,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         for (const f of Array.isArray(parsed.customFonts) ? parsed.customFonts : []) {
           void registerCustomFontFace(f);
         }
+        void get().hydrateMissingEpubCovers();
         return;
       } catch {
         // fallback to defaults
@@ -383,6 +416,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       bookmarks: s.bookmarks,
       annotations: s.annotations,
       typography: s.typography,
+      markdownTypography: s.markdownTypography,
+      recentReadingLimit: s.recentReadingLimit,
+      librarySortField: s.librarySortField,
+      librarySortOrder: s.librarySortOrder,
       presets: s.presets,
       sources: s.sources,
       providers: s.providers,
@@ -411,7 +448,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set((s) => ({
         openBookId: id,
         directBook: null,
-        books: s.books.map((b) => (b.id === id ? { ...b, lastOpenedAt: now } : b)),
+        lastReadingBookId: id,
+        lastDirectBook: null,
+        books: s.books.map((b) =>
+          b.id === id
+            ? { ...b, lastOpenedAt: now, readCount: (b.readCount || 0) + 1 }
+            : b
+        ),
       }));
       void get().persist();
     } else {
@@ -420,7 +463,62 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   openDirectBook(session) {
-    set({ directBook: session, openBookId: null });
+    set((s) => ({
+      directBook: session,
+      openBookId: null,
+      lastDirectBook: session || s.lastDirectBook,
+    }));
+  },
+
+  setLastReadingSession(bookId, direct = null) {
+    set({
+      lastReadingBookId: bookId,
+      lastDirectBook: direct,
+    });
+  },
+
+  returnToTextReading() {
+    const { lastReadingBookId, lastDirectBook, books } = get();
+    if (lastReadingBookId && books.some((b) => b.id === lastReadingBookId)) {
+      set({ openBookId: lastReadingBookId, directBook: null });
+    } else if (lastDirectBook) {
+      set({ directBook: lastDirectBook, openBookId: null });
+    }
+  },
+
+  setRecentReadingLimit(limit) {
+    const clamped = Math.max(1, Math.min(10, Math.round(limit)));
+    set({ recentReadingLimit: clamped });
+    void get().persist();
+  },
+
+  setLibrarySort(librarySortField, librarySortOrder) {
+    set({ librarySortField, librarySortOrder });
+    void get().persist();
+  },
+
+  async hydrateMissingEpubCovers() {
+    const targets = get().books.filter((b) => b.format === 'epub' && !b.coverDataUrl);
+    if (!targets.length) return;
+    let updated = false;
+    for (const b of targets) {
+      try {
+        const bytes = await readBinaryFile(`books/${b.id}.bin`);
+        if (!bytes) continue;
+        const cover = await extractEpubCoverDataUrl(b.fileName, bytes);
+        if (cover) {
+          set((s) => ({
+            books: s.books.map((x) => (x.id === b.id && !x.coverDataUrl ? { ...x, coverDataUrl: cover } : x)),
+          }));
+          updated = true;
+        }
+      } catch {
+        // skip unreadable epub
+      }
+    }
+    if (updated) {
+      await get().persist();
+    }
   },
 
   async saveDirectBookToLibrary() {
@@ -626,6 +724,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     void get().persist();
   },
 
+  updateMarkdownTypography(patch) {
+    set((s) => ({ markdownTypography: { ...s.markdownTypography, ...patch } }));
+    void get().persist();
+  },
+
   applyPreset(presetId) {
     const found = get().presets.find((p) => p.id === presetId);
     if (!found) return;
@@ -662,6 +765,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await removeSecret('source', id);
     set((s) => ({ sources: s.sources.filter((x) => x.id !== id) }));
     await get().persist();
+  },
+
+  reorderSources(fromIndex, toIndex) {
+    set((s) => {
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= s.sources.length ||
+        toIndex >= s.sources.length ||
+        fromIndex === toIndex
+      ) {
+        return s;
+      }
+      const next = [...s.sources];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      return { sources: next };
+    });
+    void get().persist();
   },
 
   toggleFavoriteDir(sourceId, dirPath) {
@@ -991,6 +1113,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }
     }
     await get().persist();
+    if (sel.books) {
+      void get().hydrateMissingEpubCovers();
+    }
   },
 
   batchUpdateBooks(bookIds, updater) {

@@ -9,6 +9,7 @@ import {
   Filter,
   FolderOpen,
   Globe,
+  GripVertical,
   HardDrive,
   HardDriveUpload,
   KeyRound,
@@ -74,6 +75,7 @@ export const SettingsPage: React.FC = () => {
     locale,
     appTheme,
     appSkin,
+    recentReadingLimit,
     securityConfig,
     books,
     bookmarks,
@@ -95,10 +97,12 @@ export const SettingsPage: React.FC = () => {
     setLocale,
     setAppTheme,
     setAppSkin,
+    setRecentReadingLimit,
     updateSecurityConfig,
     setLocked,
     saveSource,
     deleteSource,
+    reorderSources,
     getSourceSecret,
     saveProvider,
     deleteProvider,
@@ -201,15 +205,20 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  // New Provider form
+  // New/Edit Provider form
+  const [editingProviderId, setEditingProviderId] = useState<string | null>(null);
   const [provPurpose, setProvPurpose] = useState<'ai' | 'tts'>('ai');
   const [provProtocol, setProvProtocol] = useState<ProviderProfile['protocol']>('dashscope');
   const [provName, setProvName] = useState('');
   const [provUrl, setProvUrl] = useState(defaultBaseUrlForProtocol('dashscope'));
   const [provModel, setProvModel] = useState('qwen-plus');
-  const [provVoice, setProvVoice] = useState('female-shaonv');
+  const [provVoice, setProvVoice] = useState('female-yujie');
   const [provKey, setProvKey] = useState('');
   const [testingVoice, setTestingVoice] = useState(false);
+
+  // Drag-and-drop reorder state for remote sources
+  const [dragSourceIdx, setDragSourceIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
   // Sync & Backup state
   const [syncing, setSyncing] = useState(false);
@@ -366,27 +375,48 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const resetProviderForm = () => {
+    setEditingProviderId(null);
+    setProvName('');
+    setProvKey('');
+  };
+
+  const handleStartEditProvider = async (profile: ProviderProfile) => {
+    setEditingProviderId(profile.id);
+    setProvPurpose(profile.purpose);
+    setProvProtocol(profile.protocol);
+    setProvName(profile.name);
+    setProvUrl(profile.baseUrl || defaultBaseUrlForProtocol(profile.protocol));
+    setProvModel(profile.model);
+    setProvVoice(profile.voice || CHINESE_VOICES[profile.protocol]?.[0]?.id || '');
+    const savedKey = await getProviderSecret(profile.id);
+    setProvKey(savedKey || '');
+    showToast(`正在编辑「${profile.name}」`);
+  };
+
   const handleSaveProvider = async () => {
     if (!provName.trim() || !provModel.trim()) {
       showToast('请填写配置名称和模型名称');
       return;
     }
+    const existing = editingProviderId
+      ? providers.find((p) => p.id === editingProviderId)
+      : undefined;
     const profile: ProviderProfile = {
-      id: createId('prov'),
+      id: existing?.id || createId('prov'),
       name: provName.trim(),
       purpose: provPurpose,
       protocol: provProtocol,
       baseUrl: provUrl.trim() || defaultBaseUrlForProtocol(provProtocol),
       model: provModel.trim(),
       voice: provPurpose === 'tts' ? provVoice : undefined,
-      speed: 1.0,
-      format: 'mp3',
+      speed: existing?.speed ?? 1.0,
+      format: existing?.format || (provProtocol === 'gemini-tts' ? 'wav' : 'mp3'),
       updatedAt: new Date().toISOString(),
     };
     await saveProvider(profile, provKey);
-    setProvName('');
-    setProvKey('');
-    showToast('已保存 AI / 语音配置');
+    resetProviderForm();
+    showToast(existing ? '已更新 AI / 语音配置' : '已保存 AI / 语音配置');
   };
 
   const handlePreviewVoice = async (savedProfile?: ProviderProfile) => {
@@ -694,7 +724,7 @@ export const SettingsPage: React.FC = () => {
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.4.6 · 支持多阅读书源 (v3/Pro)</p>
+        <p className="text-xs opacity-60">v1.5.0 · 支持多阅读书源 (v3/Pro)</p>
       </header>
 
       {/* Section Tabs */}
@@ -792,6 +822,26 @@ export const SettingsPage: React.FC = () => {
                       </button>
                     );
                   })}
+                </div>
+              </div>
+              <div className="flex items-center justify-between pt-2 border-t border-black/5 dark:border-white/10 text-xs">
+                <div>
+                  <div className="font-medium">首页「继续阅读」展示数量</div>
+                  <div className="text-[10px] opacity-60">支持左右滑动切换最近阅读的 Top {recentReadingLimit} 本</div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    type="range"
+                    min={1}
+                    max={10}
+                    step={1}
+                    value={recentReadingLimit}
+                    onChange={(e) => setRecentReadingLimit(Number(e.target.value))}
+                    className="w-24 accent-amber-600"
+                  />
+                  <span className="w-5 text-right font-bold tabular-nums text-amber-600">
+                    {recentReadingLimit}
+                  </span>
                 </div>
               </div>
             </section>
@@ -1226,17 +1276,84 @@ export const SettingsPage: React.FC = () => {
               </button>
             </section>
 
-            {/* Existing Sources */}
+            {/* Existing Sources (drag handle supports touch & mouse reorder) */}
+            {sources.length > 1 && (
+              <div className="text-[11px] opacity-60 px-1">
+                按住左侧拖拽图标可拖动排序文件源
+              </div>
+            )}
             <div className="space-y-2">
-              {sources.map((s) => (
+              {sources.map((s, idx) => (
                 <div
                   key={s.id}
-                  className="p-3.5 rounded-2xl app-card border flex items-center justify-between gap-2"
+                  data-source-idx={idx}
+                  draggable
+                  onDragStart={() => {
+                    setDragSourceIdx(idx);
+                    setDragOverIdx(idx);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragOverIdx !== idx) setDragOverIdx(idx);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (dragSourceIdx !== null && dragSourceIdx !== idx) {
+                      reorderSources(dragSourceIdx, idx);
+                    }
+                    setDragSourceIdx(null);
+                    setDragOverIdx(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragSourceIdx(null);
+                    setDragOverIdx(null);
+                  }}
+                  className={`p-3.5 rounded-2xl app-card border flex items-center justify-between gap-2 transition ${
+                    dragOverIdx === idx && dragSourceIdx !== null && dragSourceIdx !== idx
+                      ? 'ring-2 ring-amber-500 border-amber-500'
+                      : ''
+                  } ${dragSourceIdx === idx ? 'opacity-60' : ''}`}
                 >
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold truncate">{s.name}</div>
-                    <div className="text-[11px] opacity-60 truncate">
-                      {s.type.toUpperCase()} · {s.baseUrl}
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <div
+                      className="p-1 -ml-1 text-neutral-400 cursor-grab active:cursor-grabbing touch-none shrink-0"
+                      aria-label="拖动排序"
+                      title="按住拖动排序"
+                      onTouchStart={() => {
+                        setDragSourceIdx(idx);
+                        setDragOverIdx(idx);
+                      }}
+                      onTouchMove={(e) => {
+                        const touch = e.touches[0];
+                        if (!touch) return;
+                        const el = document.elementFromPoint(touch.clientX, touch.clientY);
+                        const row = el?.closest('[data-source-idx]') as HTMLElement | null;
+                        if (row) {
+                          const targetIdx = Number(row.dataset.sourceIdx);
+                          if (Number.isInteger(targetIdx) && targetIdx !== dragOverIdx) {
+                            setDragOverIdx(targetIdx);
+                          }
+                        }
+                      }}
+                      onTouchEnd={() => {
+                        if (
+                          dragSourceIdx !== null &&
+                          dragOverIdx !== null &&
+                          dragSourceIdx !== dragOverIdx
+                        ) {
+                          reorderSources(dragSourceIdx, dragOverIdx);
+                        }
+                        setDragSourceIdx(null);
+                        setDragOverIdx(null);
+                      }}
+                    >
+                      <GripVertical className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold truncate">{s.name}</div>
+                      <div className="text-[11px] opacity-60 truncate">
+                        {s.type.toUpperCase()} · {s.baseUrl}
+                      </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -1278,7 +1395,20 @@ export const SettingsPage: React.FC = () => {
         {section === 'ai' && (
           <div className="space-y-4">
             <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
-              <h2 className="text-sm font-bold">新增 AI / 语音合成配置</h2>
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold">
+                  {editingProviderId ? '编辑 AI / 语音合成配置' : '新增 AI / 语音合成配置'}
+                </h2>
+                {editingProviderId && (
+                  <button
+                    type="button"
+                    onClick={resetProviderForm}
+                    className="text-xs text-amber-600 font-medium"
+                  >
+                    取消编辑
+                  </button>
+                )}
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 {(['ai', 'tts'] as const).map((p) => (
                   <button
@@ -1433,7 +1563,7 @@ export const SettingsPage: React.FC = () => {
                   onClick={() => void handleSaveProvider()}
                   className="flex-1 py-2.5 rounded-xl bg-amber-600 text-white text-xs font-semibold"
                 >
-                  保存配置
+                  {editingProviderId ? '保存修改' : '保存配置'}
                 </button>
               </div>
             </section>
@@ -1461,6 +1591,15 @@ export const SettingsPage: React.FC = () => {
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleStartEditProvider(p)}
+                        className="p-1.5 rounded-lg bg-black/5 dark:bg-white/10"
+                        aria-label="编辑配置"
+                        title="编辑配置"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
                       {p.purpose === 'tts' && p.protocol !== 'system' && (
                         <button
                           type="button"
@@ -1485,7 +1624,10 @@ export const SettingsPage: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void deleteProvider(p.id)}
+                        onClick={() => {
+                          if (editingProviderId === p.id) resetProviderForm();
+                          void deleteProvider(p.id);
+                        }}
                         className="p-1.5 text-neutral-400 hover:text-red-500"
                       >
                         <Trash2 className="w-4 h-4" />

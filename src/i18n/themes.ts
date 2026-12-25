@@ -1,4 +1,11 @@
-import type { AppSkinId, Locale, ReaderThemeId, TypographyPreset, TypographySettings } from '../core/types';
+import type {
+  AppSkinId,
+  Locale,
+  MarkdownTypographySettings,
+  ReaderThemeId,
+  TypographyPreset,
+  TypographySettings,
+} from '../core/types';
 
 export interface AppSkinSpec {
   id: AppSkinId;
@@ -184,6 +191,18 @@ export const DEFAULT_TYPOGRAPHY: TypographySettings = {
   textIndent: false,
   tapToTurn: true,
   landscapeDualPage: true,
+  pageTransition: 'slide',
+  autoTurnIntervalSec: 8,
+  autoScrollSpeed: 36,
+};
+
+export const DEFAULT_MARKDOWN_TYPOGRAPHY: MarkdownTypographySettings = {
+  style: 'github',
+  fontSize: 16,
+  codeFontSizeOffset: -2,
+  lineHeight: 1.68,
+  paddingHorizontal: 14,
+  codeWrap: false,
 };
 
 export const DEFAULT_PRESETS: TypographyPreset[] = [

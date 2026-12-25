@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   Headphones,
   Pause,
   Play,
@@ -25,11 +26,16 @@ export const AudioPage: React.FC = () => {
     providers,
     activeTtsProviderId,
     ttsPronunciationRules,
+    books,
+    lastReadingBookId,
+    lastDirectBook,
     setAudioIndex,
     setAudioPlaying,
     setAudioSpeed,
     setSleepTimer,
     setAudioQueue,
+    setOpenBookId,
+    returnToTextReading,
     getProviderSecret,
     showToast,
   } = useAppStore();
@@ -40,6 +46,19 @@ export const AudioPage: React.FC = () => {
   const [synthesizing, setSynthesizing] = useState(false);
 
   const currentTrack = audioQueue[audioIndex] || null;
+  const canReturnToText = Boolean(
+    lastDirectBook ||
+      (lastReadingBookId && books.some((b) => b.id === lastReadingBookId)) ||
+      (currentTrack?.bookId && books.some((b) => b.id === currentTrack.bookId))
+  );
+
+  const handleReturnToText = () => {
+    if (lastReadingBookId || lastDirectBook) {
+      returnToTextReading();
+    } else if (currentTrack?.bookId && books.some((b) => b.id === currentTrack.bookId)) {
+      setOpenBookId(currentTrack.bookId);
+    }
+  };
   const ttsProvider =
     providers.find((p) => p.id === activeTtsProviderId && p.purpose === 'tts') ||
     providers.find((p) => p.purpose === 'tts') ||
@@ -222,26 +241,38 @@ export const AudioPage: React.FC = () => {
         }}
       />
 
-      <header className="pt-safe px-5 pb-3 flex items-center justify-between">
-        <div>
+      <header className="pt-safe px-5 pb-3 flex items-center justify-between gap-2">
+        <div className="min-w-0">
           <h1 className="text-2xl font-bold tracking-tight">智能听书</h1>
-          <p className="text-xs text-neutral-500">
+          <p className="text-xs text-neutral-500 truncate">
             引擎：{ttsProvider ? `${ttsProvider.name} (${ttsProvider.model})` : '系统中文语音'}
           </p>
         </div>
-        {audioQueue.length > 0 && (
-          <button
-            type="button"
-            onClick={() => {
-              setAudioPlaying(false);
-              setAudioQueue([], 0);
-            }}
-            className="p-2 rounded-full bg-white dark:bg-neutral-800 border border-black/5 text-neutral-500"
-            aria-label="清空队列"
-          >
-            <Trash2 className="w-4 h-4" />
-          </button>
-        )}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {canReturnToText && (
+            <button
+              type="button"
+              onClick={handleReturnToText}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-600 text-white text-xs font-semibold shadow-sm active:scale-95 transition whitespace-nowrap"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              返回文字阅读
+            </button>
+          )}
+          {audioQueue.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setAudioPlaying(false);
+                setAudioQueue([], 0);
+              }}
+              className="p-2 rounded-full bg-white dark:bg-neutral-800 border border-black/5 text-neutral-500"
+              aria-label="清空队列"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </header>
 
       <main className="flex-1 overflow-y-auto px-5 pb-28 space-y-5">

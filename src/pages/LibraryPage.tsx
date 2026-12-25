@@ -1,7 +1,11 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   BookOpen,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   FilePlus2,
   FolderOpen,
   Grid2X2,
@@ -19,7 +23,19 @@ import { detectBookFormat, formatBytes } from '../core/crypto';
 import { parseBookMetaFromFileName } from '../core/export/notes-export';
 import { hapticImpact } from '../core/platform/bridge';
 import { t } from '../i18n/themes';
-import type { BookFormat, BookRecord } from '../core/types';
+import type { BookFormat, BookRecord, LibrarySortField } from '../core/types';
+
+const BOOKS_PER_PAGE = 30;
+
+const SORT_OPTIONS: Array<{ id: LibrarySortField; label: string }> = [
+  { id: 'lastOpenedAt', label: '最近阅读' },
+  { id: 'fileName', label: '文件名' },
+  { id: 'title', label: '书名' },
+  { id: 'readCount', label: '阅读次数' },
+  { id: 'addedAt', label: '添加时间' },
+  { id: 'progress', label: '阅读进度' },
+  { id: 'size', label: '文件大小' },
+];
 
 const FORMAT_BADGE: Record<BookFormat, { label: string; gradient: string }> = {
   epub: { label: 'EPUB', gradient: 'from-amber-600 to-orange-700' },
@@ -36,9 +52,13 @@ export const LibraryPage: React.FC = () => {
   const {
     books,
     locale,
+    recentReadingLimit,
+    librarySortField,
+    librarySortOrder,
     importBookBytes,
     openDirectBook,
     setOpenBookId,
+    setLibrarySort,
     toggleFavorite,
     updateBookMeta,
     batchUpdateBooks,
@@ -50,6 +70,7 @@ export const LibraryPage: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const directInputRef = useRef<HTMLInputElement | null>(null);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
   const [coverTargetId, setCoverTargetId] = useState<string | null>(null);
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -58,18 +79,24 @@ export const LibraryPage: React.FC = () => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'fav' | BookFormat>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [page, setPage] = useState(1);
+  const [pageAnimKey, setPageAnimKey] = useState(0);
   const [importing, setImporting] = useState(false);
   const [importLabel, setImportLabel] = useState('');
 
-  const recentBook = useMemo(() => {
-    if (!books.length) return null;
-    return [...books].sort((a, b) =>
-      String(b.lastOpenedAt || b.addedAt).localeCompare(String(a.lastOpenedAt || a.addedAt))
-    )[0];
-  }, [books]);
+  const recentBooks = useMemo(() => {
+    if (!books.length) return [];
+    const limit = Math.max(1, Math.min(10, recentReadingLimit || 5));
+    return [...books]
+      .sort((a, b) =>
+        String(b.lastOpenedAt || b.addedAt).localeCompare(String(a.lastOpenedAt || a.addedAt))
+      )
+      .slice(0, limit);
+  }, [books, recentReadingLimit]);
 
   const filteredBooks = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const dir = librarySortOrder === 'asc' ? 1 : -1;
     return books
       .filter((b) => {
         if (filter === 'fav' && !b.favorite) return false;
@@ -83,10 +110,60 @@ export const LibraryPage: React.FC = () => {
           b.tags.some((tag) => tag.toLowerCase().includes(q))
         );
       })
-      .sort((a, b) =>
-        String(b.lastOpenedAt || b.addedAt).localeCompare(String(a.lastOpenedAt || a.addedAt))
-      );
-  }, [books, query, filter]);
+      .sort((a, b) => {
+        let cmp = 0;
+        switch (librarySortField) {
+          case 'fileName':
+            cmp = a.fileName.localeCompare(b.fileName, 'zh-CN', { numeric: true });
+            break;
+          case 'title':
+            cmp = a.title.localeCompare(b.title, 'zh-CN', { numeric: true });
+            break;
+          case 'readCount':
+            cmp = (a.readCount || 0) - (b.readCount || 0);
+            break;
+          case 'addedAt':
+            cmp = String(a.addedAt).localeCompare(String(b.addedAt));
+            break;
+          case 'size':
+            cmp = (a.size || 0) - (b.size || 0);
+            break;
+          case 'progress':
+            cmp = (a.progress?.percent || 0) - (b.progress?.percent || 0);
+            break;
+          case 'lastOpenedAt':
+          default:
+            cmp = String(a.lastOpenedAt || a.addedAt).localeCompare(
+              String(b.lastOpenedAt || b.addedAt)
+            );
+            break;
+        }
+        if (cmp === 0) {
+          cmp = a.title.localeCompare(b.title, 'zh-CN', { numeric: true });
+        }
+        return cmp * dir;
+      });
+  }, [books, query, filter, librarySortField, librarySortOrder]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredBooks.length / BOOKS_PER_PAGE));
+  const safePage = Math.min(page, totalPages);
+  const pagedBooks = useMemo(() => {
+    const start = (safePage - 1) * BOOKS_PER_PAGE;
+    return filteredBooks.slice(start, start + BOOKS_PER_PAGE);
+  }, [filteredBooks, safePage]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [query, filter, librarySortField, librarySortOrder]);
+
+  const goToShelfPage = (nextPage: number) => {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    if (clamped === safePage) return;
+    setPage(clamped);
+    setPageAnimKey((k) => k + 1);
+    void hapticImpact('light');
+    mainScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const handleDirectRead = async (files: FileList | null) => {
     if (!files || !files.length) return;
@@ -140,7 +217,7 @@ export const LibraryPage: React.FC = () => {
   };
 
   return (
-    <div className="flex flex-col h-full app-shell-bg">
+    <div className="flex flex-col h-full w-full overflow-x-hidden app-shell-bg">
       {/* Header */}
       <header className="pt-safe px-5 pb-3 flex items-center justify-between sticky top-0 z-10 app-shell-bg/90 backdrop-blur-xl">
         <div>
@@ -228,70 +305,119 @@ export const LibraryPage: React.FC = () => {
         </div>
       </header>
 
-      <main className="flex-1 overflow-y-auto px-5 pb-28 space-y-5">
-        {/* Continue Reading Hero Card */}
-        {recentBook && !query && filter === 'all' && (
-          <section
-            onClick={() => {
-              void hapticImpact('light');
-              setOpenBookId(recentBook.id);
-            }}
-            className="relative overflow-hidden rounded-3xl p-4 bg-gradient-to-br from-neutral-900 via-neutral-800 to-stone-900 text-white shadow-lg cursor-pointer active:scale-[0.99] transition"
-          >
-            <div className="flex items-center gap-4">
-              <div className="w-16 h-22 rounded-xl overflow-hidden shrink-0 shadow-md bg-white/10 flex items-center justify-center">
-                {recentBook.coverDataUrl ? (
-                  <img
-                    src={recentBook.coverDataUrl}
-                    alt={recentBook.title}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <div
-                    className={`w-full h-full bg-gradient-to-br ${FORMAT_BADGE[recentBook.format].gradient} flex flex-col items-center justify-center p-1.5 text-center`}
-                  >
-                    <span className="text-[10px] font-bold tracking-wider opacity-90">
-                      {FORMAT_BADGE[recentBook.format].label}
-                    </span>
+      <main ref={mainScrollRef} className="flex-1 overflow-y-auto overflow-x-hidden px-5 pb-28 space-y-4">
+        {/* Continue Reading Horizontal Swipe Carousel (Top N configurable 1..10) */}
+        {recentBooks.length > 0 && !query && filter === 'all' && (
+          <section className="space-y-1.5">
+            <div className="flex items-center gap-3 overflow-x-auto snap-x snap-mandatory pb-1 no-scrollbar -mx-5 px-5">
+              {recentBooks.map((rb, idx) => (
+                <div
+                  key={rb.id}
+                  onClick={() => {
+                    void hapticImpact('light');
+                    setOpenBookId(rb.id);
+                  }}
+                  className={`relative overflow-hidden rounded-3xl p-4 bg-gradient-to-br from-neutral-900 via-neutral-800 to-stone-900 text-white shadow-lg cursor-pointer active:scale-[0.99] transition shrink-0 snap-start ${
+                    recentBooks.length === 1 ? 'w-full' : 'w-[86%] sm:w-[320px]'
+                  }`}
+                >
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-15 h-21 rounded-xl overflow-hidden shrink-0 shadow-md bg-white/10 flex items-center justify-center">
+                      {rb.coverDataUrl ? (
+                        <img
+                          src={rb.coverDataUrl}
+                          alt={rb.title}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div
+                          className={`w-full h-full bg-gradient-to-br ${FORMAT_BADGE[rb.format].gradient} flex flex-col items-center justify-center p-1.5 text-center`}
+                        >
+                          <span className="text-[10px] font-bold tracking-wider opacity-90">
+                            {FORMAT_BADGE[rb.format].label}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                          <Sparkles className="w-3 h-3" />
+                          <span>{t(locale, 'continueReading')}</span>
+                        </div>
+                        {recentBooks.length > 1 && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/10 text-white/75 tabular-nums">
+                            {idx + 1}/{recentBooks.length}
+                          </span>
+                        )}
+                      </div>
+                      <h2 className="text-sm font-bold truncate">{rb.title}</h2>
+                      <p className="text-xs text-white/65 truncate">
+                        {rb.author || rb.fileName}
+                      </p>
+                      <div className="pt-1 flex items-center gap-2.5">
+                        <div className="flex-1 h-1.5 rounded-full bg-white/15 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-amber-400 transition-all"
+                            style={{
+                              width: `${Math.max(2, Math.round((rb.progress?.percent || 0) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                        <span className="text-[11px] tabular-nums text-white/80">
+                          {Math.round((rb.progress?.percent || 0) * 100)}%
+                        </span>
+                      </div>
+                    </div>
                   </div>
-                )}
-              </div>
-              <div className="flex-1 min-w-0 space-y-1.5">
-                <div className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
-                  <Sparkles className="w-3 h-3" />
-                  <span>{t(locale, 'continueReading')}</span>
                 </div>
-                <h2 className="text-base font-bold truncate">{recentBook.title}</h2>
-                <p className="text-xs text-white/65 truncate">
-                  {recentBook.author || recentBook.fileName}
-                </p>
-                <div className="pt-1 flex items-center gap-2.5">
-                  <div className="flex-1 h-1.5 rounded-full bg-white/15 overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-amber-400 transition-all"
-                      style={{ width: `${Math.max(2, Math.round((recentBook.progress?.percent || 0) * 100))}%` }}
-                    />
-                  </div>
-                  <span className="text-[11px] tabular-nums text-white/80">
-                    {Math.round((recentBook.progress?.percent || 0) * 100)}%
-                  </span>
-                </div>
-              </div>
+              ))}
             </div>
           </section>
         )}
 
-        {/* Search & Filter Pills */}
-        <section className="space-y-3">
-          <div className="relative">
-            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-neutral-400" />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t(locale, 'searchBooks')}
-              className="w-full pl-10 pr-4 py-2.5 rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 text-sm outline-none focus:ring-2 focus:ring-amber-500/40"
-            />
+        {/* Search, Compact Sort Control & Filter Pills */}
+        <section className="space-y-2.5">
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400" />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t(locale, 'searchBooks')}
+                className="w-full pl-9 pr-3 py-2 rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 text-sm outline-none focus:ring-2 focus:ring-amber-500/40"
+              />
+            </div>
+            <div className="flex items-center rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 px-1.5 py-1 shrink-0 gap-0.5">
+              <select
+                value={librarySortField}
+                onChange={(e) => setLibrarySort(e.target.value as LibrarySortField, librarySortOrder)}
+                aria-label="排序方式"
+                className="bg-transparent text-xs font-medium outline-none pl-1 pr-0.5 max-w-[86px] truncate"
+              >
+                {SORT_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  setLibrarySort(librarySortField, librarySortOrder === 'desc' ? 'asc' : 'desc')
+                }
+                className="p-1.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-amber-600 active:scale-90 transition"
+                aria-label={librarySortOrder === 'desc' ? '当前降序，点击切换升序' : '当前升序，点击切换降序'}
+                title={librarySortOrder === 'desc' ? '降序（点击切换升序）' : '升序（点击切换降序）'}
+              >
+                {librarySortOrder === 'desc' ? (
+                  <ArrowDownWideNarrow className="w-4 h-4" />
+                ) : (
+                  <ArrowUpNarrowWide className="w-4 h-4" />
+                )}
+              </button>
+            </div>
           </div>
           <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
             {(
@@ -326,14 +452,14 @@ export const LibraryPage: React.FC = () => {
           </div>
         </section>
 
-        {/* Batch Management Bar (C3) */}
+        {/* Batch Management Bar (C3 — responsive, zero horizontal overflow) */}
         {batchMode && (
-          <section className="p-3.5 rounded-2xl app-card border space-y-2.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold">
-                批量管理（已选 {selectedIds.length} / {filteredBooks.length} 本）
+          <section className="w-full max-w-full overflow-hidden p-3.5 rounded-2xl app-card border space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold truncate">
+                已选 {selectedIds.length} / {filteredBooks.length} 本
               </span>
-              <div className="flex gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() =>
@@ -341,7 +467,7 @@ export const LibraryPage: React.FC = () => {
                       selectedIds.length === filteredBooks.length ? [] : filteredBooks.map((b) => b.id)
                     )
                   }
-                  className="px-2.5 py-1 rounded-lg bg-black/5 dark:bg-white/10"
+                  className="px-2.5 py-1 rounded-lg bg-black/5 dark:bg-white/10 whitespace-nowrap"
                 >
                   {selectedIds.length === filteredBooks.length ? '取消全选' : '全选'}
                 </button>
@@ -358,28 +484,30 @@ export const LibraryPage: React.FC = () => {
                     });
                     showToast(`已按文件名批量刮削 ${selectedIds.length} 本元数据`);
                   }}
-                  className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-600 font-medium flex items-center gap-1 disabled:opacity-40"
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-600 font-medium flex items-center gap-1 whitespace-nowrap disabled:opacity-40"
                 >
                   <Wand2 className="w-3 h-3" />
                   刮削书名/作者
                 </button>
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="grid grid-cols-2 gap-2">
               <input
                 type="text"
                 value={batchCategory}
                 onChange={(e) => setBatchCategory(e.target.value)}
                 placeholder="批量设分类"
-                className="flex-1 px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/5 outline-none"
+                className="w-full min-w-0 px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/5 outline-none"
               />
               <input
                 type="text"
                 value={batchTag}
                 onChange={(e) => setBatchTag(e.target.value)}
                 placeholder="追加标签"
-                className="flex-1 px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/5 outline-none"
+                className="w-full min-w-0 px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/5 outline-none"
               />
+            </div>
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={selectedIds.length === 0 || (!batchCategory.trim() && !batchTag.trim())}
@@ -394,24 +522,24 @@ export const LibraryPage: React.FC = () => {
                   setBatchTag('');
                   showToast('已批量更新分类与标签');
                 }}
-                className="px-3 py-1.5 rounded-xl bg-amber-600 text-white font-semibold disabled:opacity-40"
+                className="flex-1 py-2 rounded-xl bg-amber-600 text-white font-semibold disabled:opacity-40"
               >
-                应用
+                应用分类 / 标签
               </button>
+              {selectedIds.length === 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCoverTargetId(selectedIds[0]);
+                    coverInputRef.current?.click();
+                  }}
+                  className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/10 font-medium flex items-center justify-center gap-1 shrink-0"
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  换封面
+                </button>
+              )}
             </div>
-            {selectedIds.length === 1 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setCoverTargetId(selectedIds[0]);
-                  coverInputRef.current?.click();
-                }}
-                className="w-full py-1.5 rounded-xl bg-black/5 dark:bg-white/10 font-medium flex items-center justify-center gap-1"
-              >
-                <ImagePlus className="w-3.5 h-3.5" />
-                为所选书籍更换自定义封面
-              </button>
-            )}
           </section>
         )}
 
@@ -446,8 +574,8 @@ export const LibraryPage: React.FC = () => {
             </div>
           </div>
         ) : viewMode === 'grid' ? (
-          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-3.5">
-            {filteredBooks.map((book) => {
+          <div key={`grid-${pageAnimKey}`} className="shelf-page-enter grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-3.5">
+            {pagedBooks.map((book) => {
               const badge = FORMAT_BADGE[book.format];
               const pct = Math.round((book.progress?.percent || 0) * 100);
               const isSelected = selectedIds.includes(book.id);
@@ -516,8 +644,8 @@ export const LibraryPage: React.FC = () => {
             })}
           </div>
         ) : (
-          <div className="space-y-2.5">
-            {filteredBooks.map((book) => {
+          <div key={`list-${pageAnimKey}`} className="shelf-page-enter space-y-2.5">
+            {pagedBooks.map((book) => {
               const badge = FORMAT_BADGE[book.format];
               const pct = Math.round((book.progress?.percent || 0) * 100);
               const isSelected = selectedIds.includes(book.id);
@@ -592,6 +720,36 @@ export const LibraryPage: React.FC = () => {
                 </article>
               );
             })}
+          </div>
+        )}
+
+        {/* Bookshelf Pagination (30 books per page, smooth switch) */}
+        {totalPages > 1 && (
+          <div className="flex items-center justify-between gap-2 pt-2 pb-1 text-xs">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => goToShelfPage(safePage - 1)}
+              className="flex items-center gap-1 px-3 py-2 rounded-xl app-card border font-medium disabled:opacity-35 active:scale-95 transition"
+            >
+              <ChevronLeft className="w-4 h-4" />
+              上一页
+            </button>
+            <div className="flex items-center gap-1.5 tabular-nums opacity-75">
+              <span>
+                第 <strong>{safePage}</strong> / {totalPages} 页
+              </span>
+              <span className="opacity-60">· 共 {filteredBooks.length} 本</span>
+            </div>
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => goToShelfPage(safePage + 1)}
+              className="flex items-center gap-1 px-3 py-2 rounded-xl app-card border font-medium disabled:opacity-35 active:scale-95 transition"
+            >
+              下一页
+              <ChevronRight className="w-4 h-4" />
+            </button>
           </div>
         )}
       </main>
