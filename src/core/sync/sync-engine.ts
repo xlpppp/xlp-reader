@@ -1,4 +1,4 @@
-import { decodeUtf8, encodeUtf8, safePath, sha256Hex } from '../crypto';
+import { decodeUtf8, detectBookFormat, encodeUtf8, safePath, sha256Hex } from '../crypto';
 import type { RemoteSourceAdapter } from '../sources/remote-sources';
 import type {
   AnnotationRecord,
@@ -476,24 +476,263 @@ export interface FullBackupSnapshot {
   secrets?: Record<string, string>;
 }
 
-export interface BackupSnapshotSummary {
-  fileName: string;
-  createdAt: string;
-  app: string;
-  bookCount: number;
-  bookmarkCount: number;
-  annotationCount: number;
-  sourceCount: number;
-  providerCount: number;
-  cleaningRuleCount: number;
-}
-
 export interface BackupIndexEntry {
   id: string;
   fileName: string;
   createdAt: string;
   bookCount: number;
   sizeBytes: number;
+  sourceKind?: 'desktop' | 'mobile';
+}
+
+export interface RestoreSelection {
+  books: boolean;
+  notes: boolean;
+  sources: boolean;
+  providers: boolean;
+  rules: boolean;
+  presets: boolean;
+}
+
+export const DEFAULT_RESTORE_SELECTION: RestoreSelection = {
+  books: true,
+  notes: true,
+  sources: true,
+  providers: true,
+  rules: true,
+  presets: true,
+};
+
+export interface BackupSnapshotSummary {
+  fileName: string;
+  createdAt: string;
+  app: string;
+  sourceKind: 'desktop' | 'mobile';
+  bookCount: number;
+  bookmarkCount: number;
+  annotationCount: number;
+  sourceCount: number;
+  providerCount: number;
+  secretCount: number;
+  cleaningRuleCount: number;
+}
+
+function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
+  if (!raw || typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapDesktopProviderProtocol(
+  protocol: string,
+  capability: string,
+  model: string
+): ProviderProfile['protocol'] {
+  const m = (model || '').toLowerCase();
+  if (capability === 'speech') {
+    if (protocol === 'dashscope') {
+      if (m.includes('minimax')) return 'dashscope-minimax';
+      if (m.includes('cosyvoice')) return 'dashscope-cosyvoice';
+      return 'dashscope-qwen-tts';
+    }
+    if (protocol === 'gemini') return 'gemini-tts';
+    return 'openai-tts';
+  }
+  if (protocol === 'dashscope' || protocol === 'deepseek' || protocol === 'gemini') {
+    return protocol;
+  }
+  return 'openai';
+}
+
+/**
+ * Normalize either a mobile FullBackupSnapshot OR a desktop xlp-universal-reader backup
+ * (xlp-backup-*.json with localStorage/books/chromeSync) into a unified FullBackupSnapshot.
+ */
+export function normalizeBackupSnapshot(raw: unknown): FullBackupSnapshot {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('无效的备份快照格式');
+  }
+  const obj = raw as Record<string, unknown>;
+  const isDesktop =
+    obj.localStorage !== undefined &&
+    typeof obj.localStorage === 'object' &&
+    obj.localStorage !== null &&
+    !String(obj.app || '').startsWith('xlp-reader-mobile');
+
+  if (!isDesktop) {
+    return obj as unknown as FullBackupSnapshot;
+  }
+
+  const ls = obj.localStorage as Record<string, string>;
+  const createdAt = String(obj.createdAt || new Date().toISOString());
+
+  // 1. Secrets (xlp-local-secrets-v1:source:<id> / provider:<id>)
+  const secrets: Record<string, string> = {};
+  const secretPrefix = 'xlp-local-secrets-v1:';
+  for (const [k, v] of Object.entries(ls)) {
+    if (k.startsWith(secretPrefix) && typeof v === 'string' && v) {
+      secrets[k.slice(secretPrefix.length)] = v;
+    }
+  }
+
+  // 2. Remote File Sources (xlp-local-source-profiles-v1)
+  const rawSources = safeJsonParse<Array<Record<string, unknown>>>(
+    ls['xlp-local-source-profiles-v1'],
+    []
+  );
+  const sources: SourceProfile[] = rawSources
+    .filter((s) => s && typeof s.id === 'string' && typeof s.baseUrl === 'string')
+    .map((s) => ({
+      id: String(s.id),
+      name: String(s.name || s.baseUrl),
+      type:
+        s.type === 'webdav' || s.type === 'memos' || s.type === 'opds'
+          ? s.type
+          : 'seafile',
+      baseUrl: String(s.baseUrl),
+      repoId: typeof s.repoId === 'string' ? s.repoId : undefined,
+      rootPath: typeof s.rootPath === 'string' && s.rootPath.startsWith('/') ? s.rootPath : '/',
+      username: typeof s.username === 'string' ? s.username : undefined,
+      fileOrigins: typeof s.origin === 'string' && s.origin ? [s.origin] : undefined,
+      updatedAt: createdAt,
+    }));
+
+  // 3. AI & TTS Provider Profiles (xlp-next:provider-profiles)
+  const rawProviders = safeJsonParse<Array<Record<string, unknown>>>(
+    ls['xlp-next:provider-profiles'],
+    []
+  );
+  const providers: ProviderProfile[] = rawProviders
+    .filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string')
+    .map((p) => {
+      const cap = String(p.capability || 'chat');
+      const proto = String(p.protocol || 'openai');
+      const model = String(p.model || '');
+      return {
+        id: String(p.id),
+        name: String(p.name),
+        purpose: cap === 'speech' ? 'tts' : 'ai',
+        protocol: mapDesktopProviderProtocol(proto, cap, model),
+        baseUrl: String(p.endpoint || ''),
+        model,
+        voice: typeof p.voice === 'string' && p.voice ? p.voice : undefined,
+        speed: typeof p.speed === 'number' ? p.speed : 1,
+        format: typeof p.format === 'string' ? p.format : 'mp3',
+        updatedAt: createdAt,
+      };
+    });
+
+  // 4. Cleaning Rules, Subscriptions, TTS Pronunciation & Vocabulary
+  const cleaningConfig =
+    (obj.cleaningConfig as ContentCleaningConfig | undefined) ||
+    safeJsonParse<ContentCleaningConfig | undefined>(ls['xlp-next:content-cleaning-v1'], undefined);
+  const ttsPronunciationRules =
+    (Array.isArray(obj.ttsPronunciationRules)
+      ? (obj.ttsPronunciationRules as TtsPronunciationRule[])
+      : undefined) ||
+    safeJsonParse<TtsPronunciationRule[]>(ls['xlp-next:tts-pronunciation-v1'], []);
+  const vocabulary = safeJsonParse<VocabularyItem[]>(ls['xlp-next:vocabulary-v1'], []);
+
+  // 5. Books, Progress, Favorites, Classifications
+  const favSet = new Set<string>(
+    safeJsonParse<string[]>(ls['xlp-next:favorites'], []).map((x) =>
+      String(x).replace(/^book:/, '')
+    )
+  );
+  const rawBooks = Array.isArray(obj.books) ? (obj.books as Array<Record<string, unknown>>) : [];
+  const books: BookRecord[] = [];
+  for (const b of rawBooks) {
+    const id = String(b.id || '');
+    if (!ID_RE.test(id)) continue;
+    const fileName = String(b.name || `${id}.txt`);
+    const fmt = detectBookFormat(fileName) || 'txt';
+    const progRaw = safeJsonParse<Record<string, unknown>>(ls[`xlp-next:progress:${id}`], {});
+    const clsRaw = safeJsonParse<Record<string, unknown>>(ls[`xlp-next:classification:${id}`], {});
+    const isFav =
+      Boolean(b.favorite) ||
+      favSet.has(id) ||
+      ls[`xlp-next:favorite:book:${id}`] === 'true';
+    books.push({
+      id,
+      fileName,
+      title: String(b.title || fileName.replace(/\.[^.]+$/, '')),
+      author: String(b.author || ''),
+      format: fmt,
+      size: Number(b.size || 0),
+      addedAt: typeof b.added === 'number' ? new Date(b.added).toISOString() : createdAt,
+      lastOpenedAt: typeof b.opened === 'number' ? new Date(b.opened).toISOString() : createdAt,
+      favorite: isFav,
+      category: typeof clsRaw.category === 'string' ? clsRaw.category : '',
+      tags: Array.isArray(clsRaw.tags) ? (clsRaw.tags as string[]).slice(0, 12) : [],
+      progress: {
+        chapterIndex: Number(progRaw.chapter || 0),
+        chapterFraction: Number(progRaw.fraction || 0),
+        percent: Number(b.progress || 0),
+        updatedAt: createdAt,
+      },
+    });
+  }
+
+  // 6. Bookmarks & Annotations
+  const bookmarks: BookmarkRecord[] = [];
+  const annotations: AnnotationRecord[] = [];
+  for (const [k, v] of Object.entries(ls)) {
+    if (k.startsWith('xlp-next:bookmarks:')) {
+      const bookId = k.slice('xlp-next:bookmarks:'.length);
+      if (!ID_RE.test(bookId)) continue;
+      const rows = safeJsonParse<Array<Record<string, unknown>>>(v, []);
+      for (const bm of rows) {
+        bookmarks.push({
+          id: String(bm.id || `bm_${bookId.slice(0, 8)}_${bookmarks.length}`),
+          bookId,
+          chapterIndex: Number(bm.chapter ?? bm.chapterIndex ?? 0),
+          chapterFraction: Number(bm.fraction ?? bm.chapterFraction ?? 0),
+          label: String(bm.label || bm.title || '书签'),
+          excerpt: String(bm.excerpt || ''),
+          createdAt: String(bm.createdAt || createdAt),
+        });
+      }
+    } else if (k.startsWith('xlp-next:notes:')) {
+      const bookId = k.slice('xlp-next:notes:'.length);
+      if (!ID_RE.test(bookId)) continue;
+      const rows = safeJsonParse<Array<Record<string, unknown>>>(v, []);
+      for (const an of rows) {
+        annotations.push({
+          id: String(an.id || `an_${bookId.slice(0, 8)}_${annotations.length}`),
+          bookId,
+          chapterIndex: Number(an.chapter ?? an.chapterIndex ?? 0),
+          chapterFraction: Number(an.fraction ?? an.chapterFraction ?? 0),
+          quote: String(an.quote || ''),
+          note: String(an.note || ''),
+          color:
+            an.color === 'green' || an.color === 'blue' || an.color === 'pink'
+              ? an.color
+              : 'amber',
+          createdAt: String(an.createdAt || createdAt),
+          updatedAt: String(an.updatedAt || an.createdAt || createdAt),
+        });
+      }
+    }
+  }
+
+  return {
+    schema: 1,
+    app: `xlp-universal-reader ${String(obj.version || '')}`.trim(),
+    createdAt,
+    books,
+    bookmarks,
+    annotations,
+    presets: [],
+    sources,
+    providers,
+    cleaningConfig,
+    ttsPronunciationRules,
+    vocabulary,
+    secrets,
+  };
 }
 
 export async function runFullBackup(params: {
@@ -546,15 +785,25 @@ export async function listFullBackups(
   const dir = safePath(backupDir || '/xlp-reader-backup');
   const entries = await adapter.list(dir, signal);
   return entries
-    .filter((e) => e.kind === 'file' && /^snapshot-.*\.json$/i.test(e.name))
-    .map((e) => ({
-      id: e.name.replace(/^snapshot-|\.json$/gi, ''),
-      fileName: e.name,
-      createdAt: String(e.mtime || e.name.replace(/^snapshot-|\.json$/gi, '')),
-      bookCount: 0,
-      sizeBytes: e.size || 0,
-    }))
-    .sort((a, b) => b.fileName.localeCompare(a.fileName));
+    .filter(
+      (e) =>
+        e.kind === 'file' &&
+        (/^(?:snapshot|xlp-backup)-.*\.json$/i.test(e.name))
+    )
+    .map((e) => {
+      const isDesktop = /^xlp-backup-/i.test(e.name);
+      return {
+        id: e.name.replace(/^(?:snapshot|xlp-backup)-|\.json$/gi, ''),
+        fileName: e.name,
+        createdAt: String(
+          e.mtime || e.name.replace(/^(?:snapshot|xlp-backup)-|\.json$/gi, '')
+        ),
+        bookCount: 0,
+        sizeBytes: e.size || 0,
+        sourceKind: (isDesktop ? 'desktop' : 'mobile') as 'desktop' | 'mobile',
+      };
+    })
+    .sort((a, b) => b.id.localeCompare(a.id));
 }
 
 export async function inspectFullBackup(params: {
@@ -568,16 +817,22 @@ export async function inspectFullBackup(params: {
     signal: params.signal,
     limit: 32 * 1024 * 1024,
   });
-  const snapshot = JSON.parse(decodeUtf8(raw)) as FullBackupSnapshot;
+  const parsed = JSON.parse(decodeUtf8(raw));
+  const snapshot = normalizeBackupSnapshot(parsed);
+  const isDesktop =
+    /^xlp-backup-/i.test(params.fileName) ||
+    String(snapshot.app || '').includes('xlp-universal-reader');
   return {
     fileName: params.fileName,
     createdAt: snapshot.createdAt || '',
-    app: snapshot.app || 'unknown',
+    app: snapshot.app || (isDesktop ? '桌面扩展' : '移动端'),
+    sourceKind: isDesktop ? 'desktop' : 'mobile',
     bookCount: Array.isArray(snapshot.books) ? snapshot.books.length : 0,
     bookmarkCount: Array.isArray(snapshot.bookmarks) ? snapshot.bookmarks.length : 0,
     annotationCount: Array.isArray(snapshot.annotations) ? snapshot.annotations.length : 0,
     sourceCount: Array.isArray(snapshot.sources) ? snapshot.sources.length : 0,
     providerCount: Array.isArray(snapshot.providers) ? snapshot.providers.length : 0,
+    secretCount: snapshot.secrets ? Object.keys(snapshot.secrets).length : 0,
     cleaningRuleCount: Array.isArray(snapshot.cleaningConfig?.rules)
       ? snapshot.cleaningConfig!.rules.length
       : 0,
@@ -650,6 +905,7 @@ export async function restoreFullBackup(params: {
   adapter: RemoteSourceAdapter;
   backupDir: string;
   fileName: string;
+  selection?: Partial<RestoreSelection>;
   writeBookBytes: (bookId: string, bytes: Uint8Array) => Promise<void>;
   hasBookBytes: (bookId: string) => Promise<boolean>;
   signal?: AbortSignal;
@@ -659,25 +915,28 @@ export async function restoreFullBackup(params: {
     signal: params.signal,
     limit: 32 * 1024 * 1024,
   });
-  const snapshot = JSON.parse(decodeUtf8(raw)) as FullBackupSnapshot;
+  const snapshot = normalizeBackupSnapshot(JSON.parse(decodeUtf8(raw)));
   let downloadedBooks = 0;
 
-  const booksDir = safePath(`${dir}/books`);
-  for (const book of snapshot.books || []) {
-    params.signal?.throwIfAborted();
-    if (!ID_RE.test(book.id)) continue;
-    if (await params.hasBookBytes(book.id)) continue;
-    try {
-      const bytes = await params.adapter.read(`${booksDir}/${book.id}.bin`, {
-        signal: params.signal,
-        limit: MAX_BOOK_BYTES,
-      });
-      if ((await sha256Hex(bytes)) === book.id) {
-        await params.writeBookBytes(book.id, bytes);
-        downloadedBooks++;
+  const includeBooks = params.selection?.books !== false;
+  if (includeBooks) {
+    const booksDir = safePath(`${dir}/books`);
+    for (const book of snapshot.books || []) {
+      params.signal?.throwIfAborted();
+      if (!ID_RE.test(book.id)) continue;
+      if (await params.hasBookBytes(book.id)) continue;
+      try {
+        const bytes = await params.adapter.read(`${booksDir}/${book.id}.bin`, {
+          signal: params.signal,
+          limit: MAX_BOOK_BYTES,
+        });
+        if ((await sha256Hex(bytes)) === book.id) {
+          await params.writeBookBytes(book.id, bytes);
+          downloadedBooks++;
+        }
+      } catch {
+        // Book binary may not be included in backup
       }
-    } catch {
-      // Book binary may not be included in backup
     }
   }
 

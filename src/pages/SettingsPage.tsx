@@ -31,6 +31,7 @@ import {
 } from '../core/sources/remote-sources';
 import { OpdsSource } from '../core/sources/opds-source';
 import {
+  DEFAULT_RESTORE_SELECTION,
   inspectFullBackup,
   listFullBackups,
   projectPortableEntries,
@@ -39,6 +40,7 @@ import {
   syncMetadataJournal,
   type BackupIndexEntry,
   type BackupSnapshotSummary,
+  type RestoreSelection,
 } from '../core/sync/sync-engine';
 import { RemoteTargetPickerModal } from '../components/RemoteTargetPickerModal';
 import {
@@ -148,8 +150,11 @@ export const SettingsPage: React.FC = () => {
   const [newPronPattern, setNewPronPattern] = useState('');
   const [newPronReplace, setNewPronReplace] = useState('');
 
-  // Snapshot preview summary
+  // Snapshot preview summary & selective restore options
   const [previewSummary, setPreviewSummary] = useState<BackupSnapshotSummary | null>(null);
+  const [restoreSelection, setRestoreSelection] = useState<RestoreSelection>({
+    ...DEFAULT_RESTORE_SELECTION,
+  });
 
   // New/Edit Source form
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
@@ -583,9 +588,13 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const handleRestoreSnapshot = async (fileName: string, mode: 'merge' | 'overwrite' = 'merge') => {
+  const handleRestoreSnapshot = async (
+    fileName: string,
+    mode: 'merge' | 'overwrite' = 'merge',
+    selection: RestoreSelection = restoreSelection
+  ) => {
     const modeLabel = mode === 'merge' ? '合并恢复（保留更新的本机进度）' : '覆盖恢复';
-    if (!window.confirm(`确认以「${modeLabel}」方式从快照 ${fileName} 恢复数据？`)) return;
+    if (!window.confirm(`确认以「${modeLabel}」方式从快照 ${fileName} 还原所选内容？`)) return;
     setBackupBusy(true);
     try {
       const adapter = await getBackupAdapter();
@@ -593,11 +602,14 @@ export const SettingsPage: React.FC = () => {
         adapter,
         backupDir: backupConfig.backupDir,
         fileName,
+        selection,
         hasBookBytes: async (id) => (await readBinaryFile(`books/${id}.bin`)) !== null,
         writeBookBytes: (id, bytes) => writeBinaryFile(`books/${id}.bin`, bytes),
       });
-      await applyRestoredSnapshot(snapshot, mode);
-      showToast(`恢复完成！共处理 ${snapshot.books?.length || 0} 本书，下载原书 ${downloadedBooks} 本`);
+      await applyRestoredSnapshot(snapshot, mode, selection);
+      showToast(
+        `还原完成！书籍 ${selection.books ? snapshot.books?.length || 0 : 0}（下载 ${downloadedBooks}）、源 ${selection.sources ? snapshot.sources?.length || 0 : 0}、AI/语音 ${selection.providers ? snapshot.providers?.length || 0 : 0}`
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : '恢复备份失败');
     } finally {
@@ -630,7 +642,7 @@ export const SettingsPage: React.FC = () => {
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.3.2 · 兼容桌面扩展 S217 协议</p>
+        <p className="text-xs opacity-60">v1.3.3 · 支持桌面端备份选择性还原</p>
       </header>
 
       {/* Section Tabs */}
@@ -2073,13 +2085,70 @@ export const SettingsPage: React.FC = () => {
               </div>
 
               {previewSummary && (
-                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs space-y-1">
-                  <div className="font-semibold">快照摘要：{previewSummary.fileName}</div>
-                  <div className="opacity-80">
-                    来源：{previewSummary.app} · 书籍 {previewSummary.bookCount} 本 · 书签{' '}
-                    {previewSummary.bookmarkCount} · 批注 {previewSummary.annotationCount} · 文件源{' '}
-                    {previewSummary.sourceCount} · AI/TTS {previewSummary.providerCount} · 净化规则{' '}
-                    {previewSummary.cleaningRuleCount}
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs space-y-2.5">
+                  <div>
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <span className="px-1.5 py-0.5 rounded bg-amber-600 text-white text-[10px]">
+                        {previewSummary.sourceKind === 'desktop' ? '桌面端备份' : '移动端备份'}
+                      </span>
+                      <span className="truncate">{previewSummary.fileName}</span>
+                    </div>
+                    <div className="opacity-80 mt-1">
+                      书籍 {previewSummary.bookCount} · 书签 {previewSummary.bookmarkCount} · 批注{' '}
+                      {previewSummary.annotationCount} · 文件源 {previewSummary.sourceCount} · AI/语音{' '}
+                      {previewSummary.providerCount} · 凭据密钥 {previewSummary.secretCount} · 净化规则{' '}
+                      {previewSummary.cleaningRuleCount}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-amber-500/20">
+                    {(
+                      [
+                        ['books', '书籍/原文件/进度/收藏夹'],
+                        ['notes', '书签与批注笔记'],
+                        ['sources', '文件源（含 Token/密码）'],
+                        ['providers', 'AI/语音（含 API Key）'],
+                        ['rules', '净化规则/订阅/发音词典'],
+                        ['presets', '排版设置与预设'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <label key={key} className="flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={restoreSelection[key]}
+                          onChange={(e) =>
+                            setRestoreSelection((prev) => ({ ...prev, [key]: e.target.checked }))
+                          }
+                          className="accent-amber-600"
+                        />
+                        <span className="truncate">{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={backupBusy}
+                      onClick={() =>
+                        void handleRestoreSnapshot(previewSummary.fileName, 'merge', restoreSelection)
+                      }
+                      className="py-2 rounded-xl bg-amber-600 text-white font-semibold"
+                    >
+                      合并还原所选项
+                    </button>
+                    <button
+                      type="button"
+                      disabled={backupBusy}
+                      onClick={() =>
+                        void handleRestoreSnapshot(
+                          previewSummary.fileName,
+                          'overwrite',
+                          restoreSelection
+                        )
+                      }
+                      className="py-2 rounded-xl bg-rose-600 text-white font-semibold"
+                    >
+                      覆盖还原所选项
+                    </button>
                   </div>
                 </div>
               )}
@@ -2091,31 +2160,27 @@ export const SettingsPage: React.FC = () => {
                       key={item.fileName}
                       className="flex items-center justify-between gap-1.5 p-2.5 rounded-xl bg-black/5 dark:bg-white/5 text-xs"
                     >
-                      <span className="font-mono truncate flex-1">{item.fileName}</span>
+                      <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                            item.sourceKind === 'desktop'
+                              ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                              : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        >
+                          {item.sourceKind === 'desktop' ? '桌面' : '移动'}
+                        </span>
+                        <span className="font-mono truncate">{item.fileName}</span>
+                      </div>
                       <button
                         type="button"
                         disabled={backupBusy}
                         onClick={() => void handlePreviewSnapshot(item.fileName)}
-                        className="p-1.5 rounded-lg bg-black/10 dark:bg-white/10 shrink-0"
-                        title="预览快照摘要"
+                        className="px-2 py-1 rounded-lg bg-amber-600 text-white shrink-0 whitespace-nowrap flex items-center gap-1"
+                        title="预览并选择性还原"
                       >
-                        <Eye className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={backupBusy}
-                        onClick={() => void handleRestoreSnapshot(item.fileName, 'merge')}
-                        className="px-2 py-1 rounded-lg bg-amber-600 text-white shrink-0"
-                      >
-                        合并恢复
-                      </button>
-                      <button
-                        type="button"
-                        disabled={backupBusy}
-                        onClick={() => void handleRestoreSnapshot(item.fileName, 'overwrite')}
-                        className="px-2 py-1 rounded-lg bg-rose-600 text-white shrink-0"
-                      >
-                        覆盖
+                        <Eye className="w-3 h-3" />
+                        选还原
                       </button>
                     </div>
                   ))}

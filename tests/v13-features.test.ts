@@ -355,3 +355,77 @@ describe('Rule Subscriptions (Legado / Reader & Qianyue)', () => {
     expect(disabledRes.text).toBe('正文AD_TOKEN结束');
   });
 });
+
+import { normalizeBackupSnapshot } from '../src/core/sync/sync-engine';
+
+describe('Desktop-to-Mobile Backup Conversion (v1.3.3)', () => {
+  it('converts desktop xlp-backup snapshot including sources, AI/TTS, secrets, rules, books & favorites', () => {
+    const bookId = 'a'.repeat(64);
+    const desktopRaw = {
+      schema: 1,
+      createdAt: '2026-12-25T10:00:00Z',
+      version: '2.5.218',
+      localStorage: {
+        'xlp-local-source-profiles-v1': JSON.stringify([
+          {
+            id: 'src1',
+            type: 'seafile',
+            name: '家里书库',
+            baseUrl: 'https://sf.example.com/',
+            repoId: '11111111-1111-1111-1111-111111111111',
+            rootPath: '/',
+          },
+        ]),
+        'xlp-local-secrets-v1:source:src1': 'sf-token-xyz',
+        'xlp-next:provider-profiles': JSON.stringify([
+          {
+            id: 'ai1',
+            name: '百炼Qwen',
+            protocol: 'dashscope',
+            capability: 'chat',
+            endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+            model: 'qwen-plus',
+          },
+          {
+            id: 'tts1',
+            name: 'MiniMax听书',
+            protocol: 'dashscope',
+            capability: 'speech',
+            endpoint: 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+            model: 'MiniMax/speech-2.8-turbo',
+            voice: 'female-shaonv',
+          },
+        ]),
+        'xlp-local-secrets-v1:provider:ai1': 'sk-demo-key',
+        'xlp-local-secrets-v1:provider:tts1': 'sk-demo-key',
+        'xlp-next:content-cleaning-v1': JSON.stringify({
+          enabled: true,
+          collapseBlankLines: true,
+          scriptConversion: 't2s',
+          rules: [{ id: 'r1', name: '去广告', enabled: true, mode: 'text', pattern: 'AD', replacement: '', scope: 'global' }],
+        }),
+        [`xlp-next:progress:${bookId}`]: JSON.stringify({ chapter: 3, fraction: 0.45 }),
+        [`xlp-next:bookmarks:${bookId}`]: JSON.stringify([{ id: 'bm1', chapter: 3, fraction: 0.45, label: '第4章' }]),
+        [`xlp-next:notes:${bookId}`]: JSON.stringify([{ id: 'n1', chapter: 3, fraction: 0.45, quote: '原文', note: '想法' }]),
+      },
+      books: [
+        { id: bookId, name: '三体.epub', title: '三体', author: '刘慈欣', size: 12345, progress: 0.3, favorite: true },
+      ],
+    };
+
+    const norm = normalizeBackupSnapshot(desktopRaw);
+    expect(norm.sources).toHaveLength(1);
+    expect(norm.secrets?.['source:src1']).toBe('sf-token-xyz');
+    expect(norm.providers).toHaveLength(2);
+    expect(norm.providers[0]).toMatchObject({ purpose: 'ai', protocol: 'dashscope' });
+    expect(norm.providers[1]).toMatchObject({ purpose: 'tts', protocol: 'dashscope-minimax' });
+    expect(norm.secrets?.['provider:ai1']).toBe('sk-demo-key');
+    expect(norm.cleaningConfig?.enabled).toBe(true);
+    expect(norm.cleaningConfig?.rules).toHaveLength(1);
+    expect(norm.books).toHaveLength(1);
+    expect(norm.books[0]).toMatchObject({ id: bookId, favorite: true, format: 'epub' });
+    expect(norm.books[0].progress.chapterIndex).toBe(3);
+    expect(norm.bookmarks).toHaveLength(1);
+    expect(norm.annotations).toHaveLength(1);
+  });
+});

@@ -16,7 +16,11 @@ import {
   fetchRuleSubscription,
   parseExternalCleaningRules,
 } from '../core/engines/rule-subscriptions';
-import { mergeRestoredSnapshot } from '../core/sync/sync-engine';
+import {
+  DEFAULT_RESTORE_SELECTION,
+  mergeRestoredSnapshot,
+  type RestoreSelection,
+} from '../core/sync/sync-engine';
 import { DEFAULT_PRESETS, DEFAULT_TYPOGRAPHY } from '../i18n/themes';
 import type {
   AnnotationRecord,
@@ -253,7 +257,8 @@ export interface AppStoreState extends PersistedData {
       readingStats?: ReadingStatsState;
       secrets?: Record<string, string>;
     },
-    mode?: 'overwrite' | 'merge'
+    mode?: 'overwrite' | 'merge',
+    selection?: Partial<RestoreSelection>
   ): Promise<void>;
 
   // Audio queue
@@ -863,7 +868,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     return readSecret('source', '__backup__');
   },
 
-  async applyRestoredSnapshot(snapshot, mode = 'merge') {
+  async applyRestoredSnapshot(snapshot, mode = 'merge', selection) {
+    const sel: RestoreSelection = { ...DEFAULT_RESTORE_SELECTION, ...(selection || {}) };
     set((s) => {
       if (mode === 'merge') {
         const merged = mergeRestoredSnapshot(
@@ -876,40 +882,60 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             providers: s.providers,
             vocabulary: s.vocabulary,
           },
-          snapshot
+          {
+            books: sel.books ? snapshot.books : [],
+            bookmarks: sel.notes ? snapshot.bookmarks : [],
+            annotations: sel.notes ? snapshot.annotations : [],
+            presets: sel.presets ? snapshot.presets : [],
+            sources: sel.sources ? snapshot.sources : [],
+            providers: sel.providers ? snapshot.providers : [],
+            vocabulary: sel.rules ? snapshot.vocabulary : [],
+          }
         );
         return {
-          ...merged,
-          cleaningConfig: snapshot.cleaningConfig || s.cleaningConfig,
-          ttsPronunciationRules: snapshot.ttsPronunciationRules?.length
-            ? snapshot.ttsPronunciationRules
-            : s.ttsPronunciationRules,
-          readingStats: snapshot.readingStats || s.readingStats,
+          books: sel.books ? merged.books : s.books,
+          bookmarks: sel.notes ? merged.bookmarks : s.bookmarks,
+          annotations: sel.notes ? merged.annotations : s.annotations,
+          presets: sel.presets && merged.presets.length ? merged.presets : s.presets,
+          sources: sel.sources ? merged.sources : s.sources,
+          providers: sel.providers ? merged.providers : s.providers,
+          vocabulary: sel.rules ? merged.vocabulary : s.vocabulary,
+          cleaningConfig:
+            sel.rules && snapshot.cleaningConfig ? snapshot.cleaningConfig : s.cleaningConfig,
+          ttsPronunciationRules:
+            sel.rules && snapshot.ttsPronunciationRules?.length
+              ? snapshot.ttsPronunciationRules
+              : s.ttsPronunciationRules,
+          readingStats: sel.books && snapshot.readingStats ? snapshot.readingStats : s.readingStats,
         };
       }
       const bookMap = new Map(s.books.map((b) => [b.id, b]));
-      for (const b of snapshot.books || []) {
-        bookMap.set(b.id, b);
+      if (sel.books) {
+        for (const b of snapshot.books || []) bookMap.set(b.id, b);
       }
       const sourceMap = new Map(s.sources.map((x) => [x.id, x]));
-      for (const src of snapshot.sources || []) {
-        sourceMap.set(src.id, src);
+      if (sel.sources) {
+        for (const src of snapshot.sources || []) sourceMap.set(src.id, src);
       }
       const providerMap = new Map(s.providers.map((x) => [x.id, x]));
-      for (const p of snapshot.providers || []) {
-        providerMap.set(p.id, p);
+      if (sel.providers) {
+        for (const p of snapshot.providers || []) providerMap.set(p.id, p);
       }
       return {
-        books: Array.from(bookMap.values()),
-        bookmarks: snapshot.bookmarks || s.bookmarks,
-        annotations: snapshot.annotations || s.annotations,
-        presets: snapshot.presets?.length ? snapshot.presets : s.presets,
-        sources: Array.from(sourceMap.values()),
-        providers: Array.from(providerMap.values()),
-        cleaningConfig: snapshot.cleaningConfig || s.cleaningConfig,
-        ttsPronunciationRules: snapshot.ttsPronunciationRules || s.ttsPronunciationRules,
-        vocabulary: snapshot.vocabulary || s.vocabulary,
-        readingStats: snapshot.readingStats || s.readingStats,
+        books: sel.books ? Array.from(bookMap.values()) : s.books,
+        bookmarks: sel.notes && snapshot.bookmarks ? snapshot.bookmarks : s.bookmarks,
+        annotations: sel.notes && snapshot.annotations ? snapshot.annotations : s.annotations,
+        presets: sel.presets && snapshot.presets?.length ? snapshot.presets : s.presets,
+        sources: sel.sources ? Array.from(sourceMap.values()) : s.sources,
+        providers: sel.providers ? Array.from(providerMap.values()) : s.providers,
+        cleaningConfig:
+          sel.rules && snapshot.cleaningConfig ? snapshot.cleaningConfig : s.cleaningConfig,
+        ttsPronunciationRules:
+          sel.rules && snapshot.ttsPronunciationRules
+            ? snapshot.ttsPronunciationRules
+            : s.ttsPronunciationRules,
+        vocabulary: sel.rules && snapshot.vocabulary ? snapshot.vocabulary : s.vocabulary,
+        readingStats: sel.books && snapshot.readingStats ? snapshot.readingStats : s.readingStats,
       };
     });
 
@@ -917,7 +943,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       for (const [k, v] of Object.entries(snapshot.secrets)) {
         const parts = k.split(':');
         if (parts.length >= 2 && v) {
-          await writeSecret(parts[0], parts.slice(1).join(':'), v);
+          const scope = parts[0];
+          if (scope === 'source' && !sel.sources) continue;
+          if (scope === 'provider' && !sel.providers) continue;
+          await writeSecret(scope, parts.slice(1).join(':'), v);
         }
       }
     }
