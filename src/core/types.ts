@@ -1,4 +1,4 @@
-export type BookFormat = 'md' | 'txt' | 'epub' | 'mobi' | 'azw3' | 'pdf' | 'cbz';
+export type BookFormat = 'md' | 'txt' | 'epub' | 'mobi' | 'azw3' | 'pdf' | 'cbz' | 'online';
 
 export type Locale = 'zh-CN' | 'en';
 
@@ -34,9 +34,13 @@ export interface ReadingProgress {
 
 export interface BookSourceRef {
   sourceId: string;
-  sourceType: 'seafile' | 'webdav' | 'memos' | 'opds' | 'local';
+  sourceType: 'seafile' | 'webdav' | 'memos' | 'opds' | 'reader' | 'local';
   path: string;
   version?: string | null;
+  bookUrl?: string;
+  bookSourceUrl?: string;
+  bookSourceName?: string;
+  latestChapter?: string;
 }
 
 export interface BookRecord {
@@ -106,7 +110,7 @@ export interface TypographyPreset {
   settings: TypographySettings;
 }
 
-export type RemoteSourceType = 'seafile' | 'webdav' | 'memos' | 'opds';
+export type RemoteSourceType = 'seafile' | 'webdav' | 'memos' | 'opds' | 'reader';
 
 export interface SourceProfile {
   id: string;
@@ -116,6 +120,7 @@ export interface SourceProfile {
   repoId?: string; // Seafile
   rootPath: string;
   username?: string;
+  readerVersion?: 'auto' | 'v3' | 'pro'; // hectorqin/reader protocol version
   fileOrigins?: string[];
   favoriteDirs?: string[];
   updatedAt: string;

@@ -30,6 +30,7 @@ import {
   MemosSource,
 } from '../core/sources/remote-sources';
 import { OpdsSource } from '../core/sources/opds-source';
+import { ReaderBookSourceClient } from '../core/sources/reader-book-source';
 import {
   DEFAULT_RESTORE_SELECTION,
   inspectFullBackup,
@@ -166,6 +167,9 @@ export const SettingsPage: React.FC = () => {
   const [srcUser, setSrcUser] = useState('');
   const [srcSecret, setSrcSecret] = useState('');
   const [seafilePassword, setSeafilePassword] = useState('');
+  const [readerVersion, setReaderVersion] = useState<'auto' | 'v3' | 'pro'>('auto');
+  const [readerPassword, setReaderPassword] = useState('');
+  const [readerSecureKey, setReaderSecureKey] = useState('');
   const [seafileRepoOptions, setSeafileRepoOptions] = useState<SeafileRepoInfo[]>([]);
   const [testingSrc, setTestingSrc] = useState(false);
 
@@ -243,6 +247,9 @@ export const SettingsPage: React.FC = () => {
     setSrcUser('');
     setSrcSecret('');
     setSeafilePassword('');
+    setReaderVersion('auto');
+    setReaderPassword('');
+    setReaderSecureKey('');
     setSeafileRepoOptions([]);
   };
 
@@ -254,10 +261,38 @@ export const SettingsPage: React.FC = () => {
     setSrcRepoId(profile.repoId || '');
     setSrcRoot(profile.rootPath || '/');
     setSrcUser(profile.username || '');
+    setReaderVersion(profile.readerVersion || 'auto');
     setSeafilePassword('');
+    setReaderPassword('');
+    setReaderSecureKey('');
     const savedSecret = await getSourceSecret(profile.id);
     setSrcSecret(savedSecret || '');
     showToast(`正在编辑「${profile.name}」`);
+  };
+
+  const handleLoginReaderToken = async () => {
+    if (!srcUrl.trim() || !readerPassword) {
+      showToast('请先填写阅读书源地址和密码');
+      return;
+    }
+    try {
+      const client = new ReaderBookSourceClient({
+        baseUrl: srcUrl.trim(),
+        version: readerVersion,
+      });
+      const res = await client.login({
+        username: srcUser.trim(),
+        password: readerPassword,
+        secureKey: readerSecureKey.trim() || undefined,
+      });
+      setSrcSecret(res.accessToken);
+      setReaderVersion(res.version);
+      setReaderPassword('');
+      setReaderSecureKey('');
+      showToast(`已换取 Reader (${res.version}) Token（密码已清空）`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '登录换取 Token 失败');
+    }
   };
 
   const handleSaveSource = async () => {
@@ -274,6 +309,7 @@ export const SettingsPage: React.FC = () => {
       repoId: srcType === 'seafile' ? srcRepoId.trim() : undefined,
       rootPath: srcRoot.trim() || '/',
       username: srcUser.trim() || undefined,
+      readerVersion: srcType === 'reader' ? readerVersion : undefined,
       favoriteDirs: existing?.favoriteDirs,
       fileOrigins: existing?.fileOrigins,
       updatedAt: new Date().toISOString(),
@@ -297,6 +333,14 @@ export const SettingsPage: React.FC = () => {
           password: secret,
         }).fetchFeed();
         showToast(`OPDS 连接成功！「${feed.title}」共 ${feed.entries.length} 条目`);
+      } else if (profile.type === 'reader') {
+        const client = new ReaderBookSourceClient({
+          baseUrl: profile.baseUrl,
+          version: profile.readerVersion || 'auto',
+          accessToken: secret,
+        });
+        const list = await client.getBookSources();
+        showToast(`连接成功！读取到 ${list.length} 个可用阅读书源`);
       } else if (profile.type === 'seafile' && !profile.repoId) {
         const repos = await fetchSeafileRepos({ baseUrl: profile.baseUrl, token: secret });
         showToast(`连接成功！共可访问 ${repos.length} 个资料库`);
@@ -642,7 +686,7 @@ export const SettingsPage: React.FC = () => {
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.3.3 · 支持桌面端备份选择性还原</p>
+        <p className="text-xs opacity-60">v1.4.0 · 支持多阅读书源 (v3/Pro)</p>
       </header>
 
       {/* Section Tabs */}
@@ -991,19 +1035,27 @@ export const SettingsPage: React.FC = () => {
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-4 gap-2">
-                {(['seafile', 'webdav', 'memos', 'opds'] as const).map((tp) => (
+              <div className="grid grid-cols-5 gap-1.5">
+                {(
+                  [
+                    ['seafile', 'Seafile'],
+                    ['webdav', 'WebDAV'],
+                    ['memos', 'Memos'],
+                    ['opds', 'OPDS'],
+                    ['reader', '阅读书源'],
+                  ] as const
+                ).map(([tp, label]) => (
                   <button
                     key={tp}
                     type="button"
                     onClick={() => setSrcType(tp)}
-                    className={`py-2 rounded-xl text-xs font-semibold border ${
+                    className={`py-2 px-1 rounded-xl text-[11px] font-semibold border whitespace-nowrap ${
                       srcType === tp
                         ? 'border-amber-500 bg-amber-500/10 text-amber-700 dark:text-amber-300'
                         : 'border-black/10 dark:border-white/10'
                     }`}
                   >
-                    {tp.toUpperCase()}
+                    {label}
                   </button>
                 ))}
               </div>
@@ -1021,6 +1073,51 @@ export const SettingsPage: React.FC = () => {
                 placeholder="服务器 HTTPS 地址（如 https://cloud.example.com）"
                 className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
               />
+              {srcType === 'reader' && (
+                <div className="space-y-2">
+                  <select
+                    value={readerVersion}
+                    onChange={(e) => setReaderVersion(e.target.value as 'auto' | 'v3' | 'pro')}
+                    className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  >
+                    <option value="auto">协议版本：自动探测（兼容 v3 & Pro 1.2+）</option>
+                    <option value="v3">旧版 v3.x（如 v3.2.14 /reader3/*）</option>
+                    <option value="pro">新版 Pro 1.2+（/api/v1/* Bearer）</option>
+                  </select>
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={srcUser}
+                      onChange={(e) => setSrcUser(e.target.value)}
+                      placeholder="登录账号（单用户可留空）"
+                      className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    />
+                    <input
+                      type="password"
+                      value={readerPassword}
+                      onChange={(e) => setReaderPassword(e.target.value)}
+                      placeholder="登录密码（换 Token 后清空）"
+                      className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={readerSecureKey}
+                      onChange={(e) => setReaderSecureKey(e.target.value)}
+                      placeholder="独立管理密码 / SecureKey（可选，V3 单用户用）"
+                      className="flex-1 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleLoginReaderToken()}
+                      className="px-3 py-2 rounded-xl bg-amber-500/15 text-amber-600 text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      登录换 Token
+                    </button>
+                  </div>
+                </div>
+              )}
               {srcType === 'seafile' && (
                 <>
                   <div className="grid grid-cols-2 gap-2">

@@ -742,7 +742,7 @@ export async function parseBook(
     onProgress?.('解析完成', 100);
     return res;
   }
-  if (format === 'txt') {
+  if (format === 'txt' || format === 'online') {
     onProgress?.('正在智能识别编码与章节...', 50);
     const res = parseTxtBook(fileName, bytes, opts);
     onProgress?.('解析完成', 100);

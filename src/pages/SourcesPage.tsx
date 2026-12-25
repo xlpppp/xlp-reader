@@ -22,6 +22,15 @@ import {
   type MemoNote,
 } from '../core/sources/remote-sources';
 import { OpdsSource, type OpdsFeed } from '../core/sources/opds-source';
+import {
+  batchCacheReaderChapters,
+  buildTxtFromChapters,
+  ReaderBookSourceClient,
+  uploadBookToRemoteSource,
+  type ReaderSearchBook,
+  type ReaderSourceInfo,
+} from '../core/sources/reader-book-source';
+import { RemoteTargetPickerModal } from '../components/RemoteTargetPickerModal';
 import { detectBookFormat, encodeUtf8, formatBytes } from '../core/crypto';
 import { hapticImpact } from '../core/platform/bridge';
 import type { RemoteEntry, SeafileRepoInfo } from '../core/types';
@@ -49,6 +58,22 @@ export const SourcesPage: React.FC = () => {
   const [memos, setMemos] = useState<MemoNote[]>([]);
   const [opdsFeed, setOpdsFeed] = useState<OpdsFeed | null>(null);
   const [opdsHistory, setOpdsHistory] = useState<string[]>([]);
+  // Reader book-source state
+  const [readerQuery, setReaderQuery] = useState('');
+  const [readerAggregate, setReaderAggregate] = useState(true);
+  const [readerSourcesList, setReaderSourcesList] = useState<ReaderSourceInfo[]>([]);
+  const [selectedBookSourceUrl, setSelectedBookSourceUrl] = useState('');
+  const [readerResults, setReaderResults] = useState<ReaderSearchBook[]>([]);
+  const [cacheCount, setCacheCount] = useState<number>(50);
+  const [cacheProgress, setCacheProgress] = useState<string | null>(null);
+  const [uploadTargetBook, setUploadTargetBook] = useState<{
+    fileName: string;
+    bytes: Uint8Array;
+  } | null>(null);
+  const [uploadTargetSource, setUploadTargetSource] = useState<{
+    source: typeof sources[number];
+    secret: string;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
@@ -100,6 +125,18 @@ export const SourcesPage: React.FC = () => {
         setOpdsFeed(feed);
         setEntries([]);
         setMemos([]);
+        setShowRepoPicker(false);
+      } else if (activeSource.type === 'reader') {
+        const client = new ReaderBookSourceClient({
+          baseUrl: activeSource.baseUrl,
+          version: activeSource.readerVersion || 'auto',
+          accessToken: secret,
+        });
+        const list = await client.getBookSources().catch(() => []);
+        setReaderSourcesList(list);
+        setEntries([]);
+        setMemos([]);
+        setOpdsFeed(null);
         setShowRepoPicker(false);
       } else if (activeSource.type === 'seafile') {
         const targetRepo = repoOverride ?? activeRepoId ?? activeSource.repoId ?? '';
@@ -232,6 +269,125 @@ export const SourcesPage: React.FC = () => {
     void loadDirectory('/' + segs.join('/'));
   };
 
+  const handleReaderSearch = async () => {
+    if (!activeSource || !readerQuery.trim()) return;
+    setLoading(true);
+    setLoadError(null);
+    setReaderResults([]);
+    try {
+      const targetSources = readerAggregate
+        ? sources.filter((s) => s.type === 'reader')
+        : [activeSource];
+      const allHits: ReaderSearchBook[] = [];
+      await Promise.all(
+        targetSources.map(async (src) => {
+          try {
+            const sec = await getSourceSecret(src.id);
+            const client = new ReaderBookSourceClient({
+              baseUrl: src.baseUrl,
+              version: src.readerVersion || 'auto',
+              accessToken: sec,
+            });
+            const hits = await client.searchBooks(readerQuery.trim(), {
+              bookSourceUrl: !readerAggregate && selectedBookSourceUrl ? selectedBookSourceUrl : undefined,
+            });
+            for (const h of hits) {
+              allHits.push({ ...h, sourceId: src.id, sourceName: src.name });
+            }
+          } catch {
+            // keep partial results from other healthy Reader servers
+          }
+        })
+      );
+      setReaderResults(allHits);
+      if (allHits.length === 0) showToast('未搜索到匹配书籍');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '搜索书源失败';
+      setLoadError(msg);
+      showToast(msg);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCacheReaderBook = async (
+    book: ReaderSearchBook,
+    action: 'import' | 'download-local' | 'upload-cloud',
+    limitCount: number
+  ) => {
+    const src = sources.find((s) => s.id === (book.sourceId || activeSource?.id));
+    if (!src) return;
+    setCacheProgress('正在拉取章节目录...');
+    try {
+      const sec = await getSourceSecret(src.id);
+      const client = new ReaderBookSourceClient({
+        baseUrl: src.baseUrl,
+        version: src.readerVersion || 'auto',
+        accessToken: sec,
+      });
+      const chapters = await client.getChapterList(book.bookUrl, { bookSourceUrl: book.origin });
+      if (chapters.length === 0) throw new Error('未获取到章节目录');
+      const cachedMap = await batchCacheReaderChapters({
+        client,
+        bookUrl: book.bookUrl,
+        bookSourceUrl: book.origin,
+        chapters,
+        startIndex: 0,
+        count: limitCount,
+        onProgress: (done, total, title) => {
+          setCacheProgress(`正在缓存 ${done}/${total}：${title}`);
+        },
+      });
+      const assembled = chapters
+        .filter((c) => cachedMap[c.index] !== undefined)
+        .map((c) => ({ title: c.title, content: cachedMap[c.index] }));
+      const bytes = buildTxtFromChapters(
+        { title: book.name, author: book.author, originName: book.originName },
+        assembled
+      );
+      const safeName = `${book.name.replace(/[\\/:*?"<>|]/g, '_')}.txt`;
+
+      if (action === 'import') {
+        const rec = await importBookBytes(safeName, bytes, {
+          sourceId: src.id,
+          sourceType: 'reader',
+          path: book.bookUrl,
+          bookUrl: book.bookUrl,
+          bookSourceUrl: book.origin,
+          bookSourceName: book.originName,
+          latestChapter: book.latestChapterTitle,
+        });
+        setOpenBookId(rec.id);
+        showToast(`已缓存 ${assembled.length} 章并加入本地书架`);
+      } else if (action === 'download-local') {
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        const blob = new Blob([copy], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = safeName;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast(`已下载本地文件：${safeName}（${assembled.length} 章）`);
+      } else {
+        const cloudSources = sources.filter((s) => s.type === 'seafile' || s.type === 'webdav');
+        if (cloudSources.length === 0) {
+          showToast('请先在设置中配置 Seafile 或 WebDAV 文件源');
+          return;
+        }
+        const first = cloudSources[0];
+        const cloudSec = await getSourceSecret(first.id);
+        setUploadTargetBook({ fileName: safeName, bytes });
+        setUploadTargetSource({ source: first, secret: cloudSec });
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '缓存书籍失败');
+    } finally {
+      setCacheProgress(null);
+    }
+  };
+
   const filteredEntries = entries.filter((e) =>
     filterText.trim() ? e.name.toLowerCase().includes(filterText.trim().toLowerCase()) : true
   );
@@ -357,7 +513,11 @@ export const SourcesPage: React.FC = () => {
             )}
 
             {/* Directory Browser */}
-            {activeSource && activeSource.type !== 'memos' && activeSource.type !== 'opds' && !showRepoPicker && (
+            {activeSource &&
+              activeSource.type !== 'memos' &&
+              activeSource.type !== 'opds' &&
+              activeSource.type !== 'reader' &&
+              !showRepoPicker && (
               <>
                 <div className="flex items-center gap-2 app-card p-2.5 rounded-2xl border">
                   <button
@@ -508,6 +668,132 @@ export const SourcesPage: React.FC = () => {
                   )}
                 </div>
               </>
+            )}
+
+            {/* Reader Book-Source Search, Offline Batch Cache & Cloud Export View */}
+            {activeSource && activeSource.type === 'reader' && (
+              <div className="space-y-3">
+                <div className="p-3 rounded-2xl app-card border space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="search"
+                      value={readerQuery}
+                      onChange={(e) => setReaderQuery(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && void handleReaderSearch()}
+                      placeholder="输入书名或作者搜索阅读书源..."
+                      className="flex-1 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={loading || !readerQuery.trim()}
+                      onClick={() => void handleReaderSearch()}
+                      className="px-3.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold shrink-0 disabled:opacity-40"
+                    >
+                      {loading ? '搜索中...' : '搜书'}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <label className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={readerAggregate}
+                        onChange={(e) => setReaderAggregate(e.target.checked)}
+                        className="accent-amber-600"
+                      />
+                      <span>聚合搜索全部阅读书源 ({sources.filter((s) => s.type === 'reader').length})</span>
+                    </label>
+                    <select
+                      value={cacheCount}
+                      onChange={(e) => setCacheCount(Number(e.target.value))}
+                      className="px-2 py-1 rounded-lg bg-black/5 dark:bg-white/10 text-[11px] outline-none"
+                    >
+                      <option value={20}>缓存 20 章</option>
+                      <option value={50}>缓存 50 章</option>
+                      <option value={100}>缓存 100 章</option>
+                      <option value={999999}>全本缓存</option>
+                    </select>
+                  </div>
+                  {!readerAggregate && readerSourcesList.length > 0 && (
+                    <select
+                      value={selectedBookSourceUrl}
+                      onChange={(e) => setSelectedBookSourceUrl(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    >
+                      <option value="">全部启用书源 ({readerSourcesList.length})</option>
+                      {readerSourcesList.map((rs) => (
+                        <option key={rs.bookSourceUrl} value={rs.bookSourceUrl}>
+                          {rs.bookSourceName}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                {cacheProgress && (
+                  <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-xs font-medium text-amber-700 dark:text-amber-300">
+                    {cacheProgress}
+                  </div>
+                )}
+
+                {readerResults.map((item, idx) => (
+                  <div
+                    key={`${item.bookUrl}-${idx}`}
+                    className="p-3.5 rounded-2xl app-card border space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold truncate">{item.name}</div>
+                        <div className="text-[11px] opacity-65 truncate">
+                          {item.author || '未知作者'} · {item.originName}
+                          {item.sourceName ? ` (${item.sourceName})` : ''}
+                        </div>
+                        {item.latestChapterTitle && (
+                          <div className="text-[11px] text-amber-600 truncate mt-0.5">
+                            最新：{item.latestChapterTitle}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    {item.intro && (
+                      <p className="text-xs opacity-65 line-clamp-2">{item.intro}</p>
+                    )}
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        disabled={Boolean(cacheProgress)}
+                        onClick={() => void handleCacheReaderBook(item, 'import', cacheCount)}
+                        className="px-2.5 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold"
+                      >
+                        {cacheCount >= 999999 ? '全本缓存并阅读' : `缓存${cacheCount}章并阅读`}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(cacheProgress)}
+                        onClick={() => void handleCacheReaderBook(item, 'import', 999999)}
+                        className="px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 text-xs font-medium"
+                      >
+                        全本离线
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(cacheProgress)}
+                        onClick={() => void handleCacheReaderBook(item, 'download-local', cacheCount)}
+                        className="px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 text-xs font-medium"
+                      >
+                        下到本地
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(cacheProgress)}
+                        onClick={() => void handleCacheReaderBook(item, 'upload-cloud', cacheCount)}
+                        className="px-2.5 py-1.5 rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400 text-xs font-medium"
+                      >
+                        存到 Seafile/WebDAV
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
 
             {/* OPDS Catalog Source View (C2) */}
@@ -681,6 +967,53 @@ export const SourcesPage: React.FC = () => {
           </>
         )}
       </main>
+
+      {uploadTargetBook && uploadTargetSource && (
+        <RemoteTargetPickerModal
+          open={true}
+          mode="directory"
+          title={`保存「${uploadTargetBook.fileName}」到云端书库`}
+          source={uploadTargetSource.source}
+          secret={uploadTargetSource.secret}
+          availableSources={sources.filter((s) => s.type === 'seafile' || s.type === 'webdav')}
+          getSourceSecret={getSourceSecret}
+          initialRepoId={uploadTargetSource.source.repoId || ''}
+          initialDir="/"
+          onClose={() => {
+            setUploadTargetBook(null);
+            setUploadTargetSource(null);
+          }}
+          onConfirm={async (sel) => {
+            const targetSrc =
+              sources.find((s) => s.id === sel.sourceId) || uploadTargetSource.source;
+            const sec = await getSourceSecret(targetSrc.id);
+            const adapter = createRemoteAdapter(
+              targetSrc,
+              sec,
+              undefined,
+              targetSrc.type === 'seafile' ? sel.repoId || targetSrc.repoId : undefined
+            );
+            try {
+              const res = await uploadBookToRemoteSource({
+                adapter,
+                directory: sel.directory,
+                fileName: uploadTargetBook.fileName,
+                bytes: uploadTargetBook.bytes,
+              });
+              showToast(
+                res.conflict
+                  ? `云端已存在同名文件：${res.path}（未覆盖）`
+                  : `已保存至云端：${res.path}`
+              );
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '上传云端失败');
+            } finally {
+              setUploadTargetBook(null);
+              setUploadTargetSource(null);
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

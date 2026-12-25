@@ -29,6 +29,7 @@ const FORMAT_BADGE: Record<BookFormat, { label: string; gradient: string }> = {
   mobi: { label: 'MOBI', gradient: 'from-violet-600 to-purple-700' },
   azw3: { label: 'AZW3', gradient: 'from-fuchsia-600 to-purple-800' },
   cbz: { label: 'CBZ', gradient: 'from-pink-600 to-rose-700' },
+  online: { label: '书源', gradient: 'from-cyan-600 to-blue-700' },
 };
 
 export const LibraryPage: React.FC = () => {

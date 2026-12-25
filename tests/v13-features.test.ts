@@ -429,3 +429,205 @@ describe('Desktop-to-Mobile Backup Conversion (v1.3.3)', () => {
     expect(norm.annotations).toHaveLength(1);
   });
 });
+
+import {
+  batchCacheReaderChapters,
+  buildTxtFromChapters,
+  ReaderBookSourceClient,
+  uploadBookToRemoteSource,
+} from '../src/core/sources/reader-book-source';
+
+describe('hectorqin/reader Book Source Client (v3.2.14 & Pro 1.2.0)', () => {
+  it('supports v3.x login, getBookSources, searchBooks, getChapterList, getChapterContent & batch cache', async () => {
+    const mockFetch = async (url: string, init?: RequestInit) => {
+      if (url.includes('/reader3/login')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async <T,>() => ({ isSuccess: true, data: { accessToken: 'v3-tok-abc' } } as T),
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      if (url.includes('/reader3/getBookSources')) {
+        expect(url).toContain('accessToken=v3-tok-abc');
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async <T,>() =>
+            ({ data: [{ bookSourceUrl: 'https://src1.test', bookSourceName: '起点源', enabled: true }] } as T),
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      if (url.includes('/reader3/searchBookMulti')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async <T,>() =>
+            ({
+              data: [
+                {
+                  name: '凡人修仙传',
+                  author: '忘语',
+                  bookUrl: 'https://src1.test/book/1',
+                  origin: 'https://src1.test',
+                  originName: '起点源',
+                  latestChapterTitle: '大结局',
+                },
+              ],
+            } as T),
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      if (url.includes('/reader3/getChapterList')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async <T,>() =>
+            ({
+              data: [
+                { index: 0, title: '第一章 山边小村', url: '/c/0' },
+                { index: 1, title: '第二章 青牛镇', url: '/c/1' },
+              ],
+            } as T),
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      if (url.includes('/reader3/getBookContent')) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async <T,>() => ({ data: `第${Number(body.index) + 1}章正文内容` } as T),
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      return {
+        ok: false,
+        status: 404,
+        headers: new Headers(),
+        text: async () => '',
+        json: async <T,>() => ({} as T),
+        arrayBuffer: async () => new ArrayBuffer(0),
+      };
+    };
+
+    const client = new ReaderBookSourceClient({
+      baseUrl: 'https://reader-v3.example.com',
+      version: 'v3',
+      fetcher: mockFetch,
+    });
+    const login = await client.login({ username: 'admin', password: 'secret', secureKey: 'adm-key' });
+    expect(login.accessToken).toBe('v3-tok-abc');
+    expect(login.version).toBe('v3');
+
+    const srcs = await client.getBookSources();
+    expect(srcs).toHaveLength(1);
+    const hits = await client.searchBooks('凡人');
+    expect(hits[0].name).toBe('凡人修仙传');
+    const chapters = await client.getChapterList(hits[0].bookUrl);
+    expect(chapters).toHaveLength(2);
+
+    const cached = await batchCacheReaderChapters({
+      client,
+      bookUrl: hits[0].bookUrl,
+      chapters,
+      startIndex: 0,
+      count: 2,
+    });
+    expect(cached[0]).toBe('第1章正文内容');
+    expect(cached[1]).toBe('第2章正文内容');
+
+    const txtBytes = buildTxtFromChapters(
+      { title: '凡人修仙传', author: '忘语', originName: '起点源' },
+      chapters.map((c) => ({ title: c.title, content: cached[c.index] }))
+    );
+    const txt = new TextDecoder().decode(txtBytes);
+    expect(txt).toContain('第一章 山边小村');
+    expect(txt).toContain('第2章正文内容');
+
+    let uploadedPath = '';
+    const uploadRes = await uploadBookToRemoteSource({
+      adapter: {
+        type: 'webdav',
+        list: async () => [],
+        read: async () => new Uint8Array(),
+        createDirectory: async () => ({ created: true }),
+        writeImmutable: async (p) => {
+          uploadedPath = p;
+          return { conflict: false };
+        },
+      },
+      directory: '/ebooks',
+      fileName: '凡人修仙传.txt',
+      bytes: txtBytes,
+    });
+    expect(uploadedPath).toBe('/ebooks/凡人修仙传.txt');
+    expect(uploadRes.conflict).toBe(false);
+  });
+
+  it('auto-detects Pro 1.2.0 and sends Bearer Authorization header', async () => {
+    let seenAuth = '';
+    const mockFetch = async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/v1/health')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '{"ok":true}',
+          json: async <T,>() => ({ ok: true } as T),
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      if (url.endsWith('/api/v1/auth/login')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async <T,>() => ({ accessToken: 'pro-jwt-999' } as T),
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      if (url.includes('/api/v1/book-sources')) {
+        seenAuth = (init?.headers as Record<string, string>)?.Authorization || '';
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async <T,>() => ([{ url: 'https://s2.test', name: 'Pro书源' }] as T),
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      return {
+        ok: false,
+        status: 404,
+        headers: new Headers(),
+        text: async () => '',
+        json: async <T,>() => ({} as T),
+        arrayBuffer: async () => new ArrayBuffer(0),
+      };
+    };
+
+    const client = new ReaderBookSourceClient({
+      baseUrl: 'https://reader-pro.example.com',
+      version: 'auto',
+      fetcher: mockFetch,
+    });
+    const login = await client.login({ username: 'xlp', password: 'pw' });
+    expect(login.version).toBe('pro');
+    const list = await client.getBookSources();
+    expect(list).toHaveLength(1);
+    expect(seenAuth).toBe('Bearer pro-jwt-999');
+  });
+});
