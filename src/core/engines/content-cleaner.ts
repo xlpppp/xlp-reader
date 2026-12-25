@@ -174,7 +174,7 @@ export function collapseExcessBlankLinesHtml(html: string): string {
 }
 
 const MAX_PATTERN_LEN = 500;
-const MAX_RULE_COUNT = 200;
+const MAX_RULE_COUNT = 1000;
 
 export function compileRuleRegex(rule: CleaningRule): RegExp | null {
   if (!rule.pattern || rule.pattern.length > MAX_PATTERN_LEN) return null;
@@ -193,13 +193,26 @@ export function compileRuleRegex(rule: CleaningRule): RegExp | null {
 
 export function getActiveCleaningRules(
   config: ContentCleaningConfig,
-  opts?: { bookId?: string; format?: BookFormat }
+  opts?: { bookId?: string; bookTitle?: string; format?: BookFormat }
 ): CleaningRule[] {
   if (!config?.enabled || !Array.isArray(config.rules)) return [];
+  const disabledSubs = new Set(
+    (config.subscriptions || []).filter((s) => !s.enabled).map((s) => s.id)
+  );
+  const title = (opts?.bookTitle || '').trim();
   return config.rules.slice(0, MAX_RULE_COUNT).filter((r) => {
     if (!r.enabled || !r.pattern) return false;
+    if (r.subscriptionId && disabledSubs.has(r.subscriptionId)) return false;
     if (r.scope === 'book' && opts?.bookId && r.bookId && r.bookId !== opts.bookId) return false;
     if (r.scope === 'book' && !opts?.bookId) return false;
+    if (r.bookScope && title) {
+      const scopes = r.bookScope.split(/[,，|]/).map((s) => s.trim()).filter(Boolean);
+      if (scopes.length > 0 && !scopes.some((s) => title.includes(s))) return false;
+    }
+    if (r.excludeScope && title) {
+      const excludes = r.excludeScope.split(/[,，|]/).map((s) => s.trim()).filter(Boolean);
+      if (excludes.some((s) => title.includes(s))) return false;
+    }
     if (r.formats && r.formats.length > 0 && opts?.format && !r.formats.includes(opts.format)) {
       return false;
     }

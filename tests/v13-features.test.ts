@@ -254,3 +254,104 @@ describe('Merge Restore (C1) & OPDS Catalog Parser (C2)', () => {
     });
   });
 });
+
+import {
+  fetchRuleSubscription,
+  parseExternalCleaningRules,
+} from '../src/core/engines/rule-subscriptions';
+
+describe('Rule Subscriptions (Legado / Reader & Qianyue)', () => {
+  it('auto-detects and parses Legado (阅读) replaceRule JSON', () => {
+    const legadoJson = JSON.stringify([
+      {
+        id: 101,
+        name: '去除章节末尾广告',
+        group: '通用',
+        pattern: '本章未完.*继续阅读',
+        replacement: '',
+        isEnabled: true,
+        isRegex: true,
+        scopeContent: true,
+        scopeTitle: false,
+      },
+      {
+        id: 102,
+        name: '纯文本替换',
+        pattern: '笔趣阁',
+        replacement: '',
+        isEnabled: true,
+        isRegex: false,
+      },
+      {
+        id: 103,
+        name: '仅标题规则应跳过',
+        pattern: '第.*章',
+        replacement: '',
+        scopeTitle: true,
+        scopeContent: false,
+      },
+    ]);
+    const bundle = parseExternalCleaningRules(legadoJson, { subscriptionId: 'sub1' });
+    expect(bundle.detectedFormat).toBe('legado');
+    expect(bundle.rules).toHaveLength(2);
+    expect(bundle.skipped).toBe(1);
+    expect(bundle.rules[0].mode).toBe('regex');
+    expect(bundle.rules[1].mode).toBe('text');
+    expect(bundle.rules[0].subscriptionId).toBe('sub1');
+  });
+
+  it('auto-detects and parses Qianyue (千阅) wrapped JSON rules', () => {
+    const qianyueJson = JSON.stringify({
+      rules: [
+        {
+          ruleName: '千阅去水印',
+          find: '手机看小说请访问.*',
+          replaceTo: '',
+          useRegex: true,
+          enable: true,
+          category: '千阅精选',
+        },
+      ],
+    });
+    const bundle = parseExternalCleaningRules(qianyueJson);
+    expect(bundle.detectedFormat).toBe('qianyue');
+    expect(bundle.rules).toHaveLength(1);
+    expect(bundle.rules[0].name).toBe('千阅去水印');
+    expect(bundle.rules[0].group).toBe('千阅精选');
+  });
+
+  it('fetches remote rule subscription over HTTPS and respects disabled subscription toggle', async () => {
+    const mockFetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () =>
+        JSON.stringify([{ name: '远程广告', pattern: 'AD_TOKEN', replacement: '', isRegex: false }]),
+      json: async <T,>() => ({} as T),
+      arrayBuffer: async () => new ArrayBuffer(0),
+    });
+    const res = await fetchRuleSubscription(
+      { id: 's1', name: '阅读订阅', url: 'https://rules.example.com/legado.json' },
+      { fetcher: mockFetch }
+    );
+    expect(res.rules).toHaveLength(1);
+
+    const enabledRes = applyCleaningToText('正文AD_TOKEN结束', {
+      enabled: true,
+      collapseBlankLines: false,
+      scriptConversion: 'none',
+      rules: res.rules,
+      subscriptions: [{ id: 's1', name: '阅读订阅', url: 'https://rules.example.com/legado.json', format: 'legado', enabled: true, ruleCount: 1, updatedAt: '' }],
+    });
+    expect(enabledRes.text).toBe('正文结束');
+
+    const disabledRes = applyCleaningToText('正文AD_TOKEN结束', {
+      enabled: true,
+      collapseBlankLines: false,
+      scriptConversion: 'none',
+      rules: res.rules,
+      subscriptions: [{ id: 's1', name: '阅读订阅', url: 'https://rules.example.com/legado.json', format: 'legado', enabled: false, ruleCount: 1, updatedAt: '' }],
+    });
+    expect(disabledRes.text).toBe('正文AD_TOKEN结束');
+  });
+});

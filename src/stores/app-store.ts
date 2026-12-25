@@ -12,6 +12,10 @@ import {
 } from '../core/platform/bridge';
 import { parseBook } from '../core/engines/book-parser';
 import { DEFAULT_CLEANING_CONFIG } from '../core/engines/content-cleaner';
+import {
+  fetchRuleSubscription,
+  parseExternalCleaningRules,
+} from '../core/engines/rule-subscriptions';
 import { mergeRestoredSnapshot } from '../core/sync/sync-engine';
 import { DEFAULT_PRESETS, DEFAULT_TYPOGRAPHY } from '../i18n/themes';
 import type {
@@ -31,6 +35,7 @@ import type {
   ProviderProfile,
   ReadingProgress,
   ReadingStatsState,
+  RuleSubscription,
   SecurityConfig,
   SourceProfile,
   SyncConfig,
@@ -191,6 +196,11 @@ export interface AppStoreState extends PersistedData {
   addCleaningRule(rule: Omit<CleaningRule, 'id'>): void;
   toggleCleaningRule(id: string): void;
   deleteCleaningRule(id: string): void;
+  addRuleSubscription(name: string, url: string): Promise<{ count: number; format: string }>;
+  refreshRuleSubscription(id: string): Promise<{ count: number; format: string }>;
+  toggleRuleSubscription(id: string): void;
+  deleteRuleSubscription(id: string): void;
+  importCleaningRulesJson(rawJson: string, groupName?: string): { count: number; format: string; skipped: number };
   saveTtsPronunciationRule(rule: Omit<TtsPronunciationRule, 'id'> & { id?: string }): void;
   deleteTtsPronunciationRule(id: string): void;
 
@@ -955,6 +965,111 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       },
     }));
     void get().persist();
+  },
+
+  async addRuleSubscription(name, url) {
+    const sub: RuleSubscription = {
+      id: createId('sub'),
+      name: name.trim() || '自定义规则订阅',
+      url: url.trim(),
+      format: 'auto',
+      enabled: true,
+      ruleCount: 0,
+      updatedAt: '',
+    };
+    const bundle = await fetchRuleSubscription(sub);
+    sub.format = bundle.detectedFormat === 'generic' ? 'auto' : bundle.detectedFormat;
+    sub.ruleCount = bundle.rules.length;
+    sub.updatedAt = new Date().toISOString();
+    set((s) => ({
+      cleaningConfig: {
+        ...s.cleaningConfig,
+        enabled: true,
+        subscriptions: [...(s.cleaningConfig.subscriptions || []), sub],
+        rules: [...s.cleaningConfig.rules, ...bundle.rules],
+      },
+    }));
+    await get().persist();
+    return { count: bundle.rules.length, format: bundle.detectedFormat };
+  },
+
+  async refreshRuleSubscription(id) {
+    const sub = (get().cleaningConfig.subscriptions || []).find((x) => x.id === id);
+    if (!sub) throw new Error('订阅源不存在');
+    try {
+      const bundle = await fetchRuleSubscription(sub);
+      const now = new Date().toISOString();
+      set((s) => ({
+        cleaningConfig: {
+          ...s.cleaningConfig,
+          subscriptions: (s.cleaningConfig.subscriptions || []).map((x) =>
+            x.id === id
+              ? {
+                  ...x,
+                  format: bundle.detectedFormat === 'generic' ? x.format : bundle.detectedFormat,
+                  ruleCount: bundle.rules.length,
+                  updatedAt: now,
+                  lastError: undefined,
+                }
+              : x
+          ),
+          rules: [
+            ...s.cleaningConfig.rules.filter((r) => r.subscriptionId !== id),
+            ...bundle.rules,
+          ],
+        },
+      }));
+      await get().persist();
+      return { count: bundle.rules.length, format: bundle.detectedFormat };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set((s) => ({
+        cleaningConfig: {
+          ...s.cleaningConfig,
+          subscriptions: (s.cleaningConfig.subscriptions || []).map((x) =>
+            x.id === id ? { ...x, lastError: msg } : x
+          ),
+        },
+      }));
+      await get().persist();
+      throw err;
+    }
+  },
+
+  toggleRuleSubscription(id) {
+    set((s) => ({
+      cleaningConfig: {
+        ...s.cleaningConfig,
+        subscriptions: (s.cleaningConfig.subscriptions || []).map((x) =>
+          x.id === id ? { ...x, enabled: !x.enabled } : x
+        ),
+      },
+    }));
+    void get().persist();
+  },
+
+  deleteRuleSubscription(id) {
+    set((s) => ({
+      cleaningConfig: {
+        ...s.cleaningConfig,
+        subscriptions: (s.cleaningConfig.subscriptions || []).filter((x) => x.id !== id),
+        rules: s.cleaningConfig.rules.filter((r) => r.subscriptionId !== id),
+      },
+    }));
+    void get().persist();
+  },
+
+  importCleaningRulesJson(rawJson, groupName) {
+    const bundle = parseExternalCleaningRules(rawJson, { defaultGroup: groupName || '本地导入' });
+    set((s) => ({
+      cleaningConfig: {
+        ...s.cleaningConfig,
+        enabled: true,
+        rules: [...s.cleaningConfig.rules, ...bundle.rules],
+      },
+    }));
+    void get().persist();
+    return { count: bundle.rules.length, format: bundle.detectedFormat, skipped: bundle.skipped };
   },
 
   saveTtsPronunciationRule(rule) {

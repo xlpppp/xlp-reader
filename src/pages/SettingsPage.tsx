@@ -110,6 +110,11 @@ export const SettingsPage: React.FC = () => {
     addCleaningRule,
     toggleCleaningRule,
     deleteCleaningRule,
+    addRuleSubscription,
+    refreshRuleSubscription,
+    toggleRuleSubscription,
+    deleteRuleSubscription,
+    importCleaningRulesJson,
     saveTtsPronunciationRule,
     deleteTtsPronunciationRule,
     setDailyGoalMinutes,
@@ -134,6 +139,11 @@ export const SettingsPage: React.FC = () => {
   const [newRuleMode, setNewRuleMode] = useState<'text' | 'regex'>('regex');
   const [newRulePattern, setNewRulePattern] = useState('');
   const [newRuleReplace, setNewRuleReplace] = useState('');
+  const [subName, setSubName] = useState('');
+  const [subUrl, setSubUrl] = useState('');
+  const [subBusy, setSubBusy] = useState(false);
+  const [pasteJsonOpen, setPasteJsonOpen] = useState(false);
+  const [pasteJsonText, setPasteJsonText] = useState('');
   const [newPronPattern, setNewPronPattern] = useState('');
   const [newPronReplace, setNewPronReplace] = useState('');
 
@@ -619,7 +629,7 @@ export const SettingsPage: React.FC = () => {
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.3.0 · 兼容桌面扩展 S216 协议</p>
+        <p className="text-xs opacity-60">v1.3.1 · 兼容桌面扩展 S217 协议</p>
       </header>
 
       {/* Section Tabs */}
@@ -1471,6 +1481,196 @@ export const SettingsPage: React.FC = () => {
                   </div>
                 ))}
               </div>
+            </section>
+
+            {/* Rule Subscriptions & Import (Legado / 阅读 / 千阅 / JSON) */}
+            <section className="rounded-2xl app-card border p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold">净化规则库订阅与导入（千阅 / 阅读 Legado / JSON）</h2>
+                  <p className="text-[11px] opacity-60">
+                    自动识别阅读（Legado）、千阅及通用 JSON 替换规则库
+                  </p>
+                </div>
+                {(cleaningConfig.subscriptions || []).length > 0 && (
+                  <button
+                    type="button"
+                    disabled={subBusy}
+                    onClick={async () => {
+                      setSubBusy(true);
+                      let ok = 0;
+                      for (const s of cleaningConfig.subscriptions || []) {
+                        try {
+                          await refreshRuleSubscription(s.id);
+                          ok++;
+                        } catch {
+                          // individual error stored on sub.lastError
+                        }
+                      }
+                      setSubBusy(false);
+                      showToast(`已完成订阅更新：成功 ${ok}/${(cleaningConfig.subscriptions || []).length} 个`);
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl bg-amber-500/15 text-amber-600 text-xs font-semibold shrink-0"
+                  >
+                    {subBusy ? '更新中...' : '全部更新'}
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={subName}
+                  onChange={(e) => setSubName(e.target.value)}
+                  placeholder="订阅名称（如：千阅净化库 / 阅读精选规则）"
+                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                />
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    value={subUrl}
+                    onChange={(e) => setSubUrl(e.target.value)}
+                    placeholder="规则库订阅地址（https://.../replaceRule.json）"
+                    className="flex-1 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={subBusy || !subUrl.trim()}
+                    onClick={async () => {
+                      setSubBusy(true);
+                      try {
+                        const res = await addRuleSubscription(subName, subUrl);
+                        setSubName('');
+                        setSubUrl('');
+                        showToast(`订阅成功（${res.format}）：导入 ${res.count} 条规则`);
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : '拉取规则订阅失败');
+                      } finally {
+                        setSubBusy(false);
+                      }
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold shrink-0 disabled:opacity-40"
+                  >
+                    {subBusy ? '拉取中...' : '添加订阅'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label className="flex-1 py-2 rounded-xl bg-black/5 dark:bg-white/10 text-xs font-medium text-center cursor-pointer">
+                  导入本地 JSON 规则文件
+                  <input
+                    type="file"
+                    accept=".json,.txt"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      try {
+                        const text = await f.text();
+                        const res = importCleaningRulesJson(text, f.name.replace(/\.[^.]+$/, ''));
+                        showToast(`导入成功（${res.format}）：${res.count} 条规则`);
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : '导入失败');
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setPasteJsonOpen((v) => !v)}
+                  className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/10 text-xs font-medium"
+                >
+                  粘贴 JSON
+                </button>
+              </div>
+
+              {pasteJsonOpen && (
+                <div className="space-y-2">
+                  <textarea
+                    rows={4}
+                    value={pasteJsonText}
+                    onChange={(e) => setPasteJsonText(e.target.value)}
+                    placeholder="粘贴阅读（Legado）、千阅或 JSON 规则数组..."
+                    className="w-full p-2.5 rounded-xl bg-black/5 dark:bg-white/5 text-xs font-mono outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        const res = importCleaningRulesJson(pasteJsonText, '粘贴导入');
+                        setPasteJsonText('');
+                        setPasteJsonOpen(false);
+                        showToast(`已导入 ${res.count} 条规则（${res.format}）`);
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : 'JSON 解析失败');
+                      }
+                    }}
+                    className="w-full py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold"
+                  >
+                    解析并导入规则
+                  </button>
+                </div>
+              )}
+
+              {(cleaningConfig.subscriptions || []).length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  {(cleaningConfig.subscriptions || []).map((sub) => (
+                    <div
+                      key={sub.id}
+                      className="p-2.5 rounded-xl bg-black/5 dark:bg-white/5 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <label className="flex items-center gap-2 min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          checked={sub.enabled}
+                          onChange={() => toggleRuleSubscription(sub.id)}
+                          className="accent-amber-600 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-semibold truncate">
+                            {sub.name}{' '}
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 uppercase">
+                              {sub.format} · {sub.ruleCount}条
+                            </span>
+                          </div>
+                          <div className="text-[10px] opacity-60 truncate">{sub.url}</div>
+                          {sub.lastError && (
+                            <div className="text-[10px] text-rose-500 truncate">{sub.lastError}</div>
+                          )}
+                        </div>
+                      </label>
+                      <button
+                        type="button"
+                        disabled={subBusy}
+                        onClick={async () => {
+                          setSubBusy(true);
+                          try {
+                            const res = await refreshRuleSubscription(sub.id);
+                            showToast(`已更新「${sub.name}」：${res.count} 条规则`);
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : '更新失败');
+                          } finally {
+                            setSubBusy(false);
+                          }
+                        }}
+                        className="p-1.5 rounded-lg bg-black/5 dark:bg-white/10 shrink-0"
+                        title="更新此订阅"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${subBusy ? 'animate-spin' : ''}`} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteRuleSubscription(sub.id)}
+                        className="p-1.5 text-neutral-400 hover:text-rose-500 shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
 
             {/* TTS Pronunciation Dictionary (B4) */}

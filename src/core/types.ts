@@ -199,8 +199,23 @@ export interface CleaningRule {
   replacement: string;
   scope: 'global' | 'book';
   bookId?: string;
+  bookScope?: string; // Optional Legado/Qianyue book title scope filter
+  excludeScope?: string;
+  group?: string;
+  subscriptionId?: string;
   formats?: BookFormat[];
   builtin?: boolean;
+}
+
+export interface RuleSubscription {
+  id: string;
+  name: string;
+  url: string;
+  format: 'auto' | 'legado' | 'qianyue' | 'xlp';
+  enabled: boolean;
+  ruleCount: number;
+  updatedAt: string;
+  lastError?: string;
 }
 
 export interface ContentCleaningConfig {
@@ -208,6 +223,7 @@ export interface ContentCleaningConfig {
   collapseBlankLines: boolean; // Collapse 3+ consecutive blank lines into 2
   scriptConversion: 'none' | 't2s' | 's2t';
   rules: CleaningRule[];
+  subscriptions?: RuleSubscription[];
 }
 
 export interface TtsPronunciationRule {
