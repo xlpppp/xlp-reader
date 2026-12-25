@@ -18,6 +18,7 @@ import {
   ScanFace,
   Trash2,
   Type,
+  Upload,
   Volume2,
 } from 'lucide-react';
 import { useAppStore } from '../stores/app-store';
@@ -125,9 +126,9 @@ export const SettingsPage: React.FC = () => {
 
   const [section, setSection] = useState<'general' | 'sources' | 'ai' | 'rules' | 'sync'>('general');
 
-  // Target Picker modal state (shared by Sync & Backup)
+  // Target Picker modal state (shared by Sync, Backup & Cloud Font Import)
   const [pickerState, setPickerState] = useState<{
-    mode: 'sync' | 'backup';
+    mode: 'sync' | 'backup' | 'font';
     source: SourceProfile;
     secret: string;
     initialRepoId?: string;
@@ -629,7 +630,7 @@ export const SettingsPage: React.FC = () => {
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.3.1 · 兼容桌面扩展 S217 协议</p>
+        <p className="text-xs opacity-60">v1.3.2 · 兼容桌面扩展 S217 协议</p>
       </header>
 
       {/* Section Tabs */}
@@ -876,25 +877,57 @@ export const SettingsPage: React.FC = () => {
               </div>
             </section>
 
-            {/* Custom Fonts Import (D3) */}
+            {/* Custom Fonts Import (D3: Local + Seafile/WebDAV Cloud Browser) */}
             <section className="rounded-2xl app-card border p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Type className="w-4 h-4 text-amber-600" />
-                  <h2 className="text-sm font-bold">自定义阅读字体（.ttf / .otf / .woff2）</h2>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Type className="w-4 h-4 text-amber-600 shrink-0" />
+                  <h2 className="text-sm font-bold truncate">自定义字体（.ttf / .otf / .woff2）</h2>
                 </div>
-                <label className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-medium cursor-pointer">
-                  导入字体
-                  <input
-                    type="file"
-                    accept=".ttf,.otf,.woff2"
-                    className="hidden"
-                    onChange={(e) => {
-                      void handleImportFontFile(e.target.files);
-                      e.target.value = '';
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const remoteSources = sources.filter(
+                        (s) => s.type === 'seafile' || s.type === 'webdav'
+                      );
+                      if (remoteSources.length === 0) {
+                        showToast('请先在「远程文件源」中添加 Seafile 或 WebDAV');
+                        return;
+                      }
+                      const first = remoteSources[0];
+                      const sec = await getSourceSecret(first.id);
+                      setPickerState({
+                        mode: 'font',
+                        source: first,
+                        secret: sec,
+                        initialRepoId: first.repoId || '',
+                        initialDir: '/',
+                      });
                     }}
-                  />
-                </label>
+                    className="p-2 rounded-full app-card border active:scale-95 transition"
+                    aria-label="从云端文件源提取字体"
+                    title="从 Seafile / WebDAV 提取字体"
+                  >
+                    <DownloadCloud className="w-4 h-4 text-amber-600" />
+                  </button>
+                  <label
+                    className="p-2 rounded-full bg-amber-600 text-white active:scale-95 transition cursor-pointer inline-flex items-center justify-center"
+                    aria-label="本地导入字体"
+                    title="从本地导入字体"
+                  >
+                    <Upload className="w-4 h-4" />
+                    <input
+                      type="file"
+                      accept=".ttf,.otf,.woff2"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleImportFontFile(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                </div>
               </div>
               {customFonts.length === 0 ? (
                 <div className="text-xs opacity-60">暂未导入自定义字体，导入后可在阅读排版面板中选用。</div>
@@ -1887,32 +1920,32 @@ export const SettingsPage: React.FC = () => {
               )}
             </section>
 
-            {/* Full Backup & Restore (Desktop S208/S216 Compatible + Reuse File Source + Repo/Dir Picker) */}
+            {/* Full Backup & Restore */}
             <section className="rounded-2xl bg-white dark:bg-neutral-900 border border-black/5 dark:border-white/10 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-bold">全量备份与一键恢复（互通桌面扩展）</h2>
-                <div className="flex gap-1 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-bold truncate">全量备份与一键恢复</h2>
+                <div className="flex gap-1 text-[11px] shrink-0">
                   <button
                     type="button"
                     onClick={() => void updateBackupConfig({ sourceMode: 'reuse' })}
-                    className={`px-2 py-1 rounded-lg ${
+                    className={`px-2.5 py-1 rounded-lg whitespace-nowrap ${
                       backupConfig.sourceMode !== 'custom'
                         ? 'bg-amber-600 text-white'
                         : 'bg-black/5 dark:bg-white/10'
                     }`}
                   >
-                    复用文件源
+                    复用源
                   </button>
                   <button
                     type="button"
                     onClick={() => void updateBackupConfig({ sourceMode: 'custom' })}
-                    className={`px-2 py-1 rounded-lg ${
+                    className={`px-2.5 py-1 rounded-lg whitespace-nowrap ${
                       backupConfig.sourceMode === 'custom'
                         ? 'bg-amber-600 text-white'
                         : 'bg-black/5 dark:bg-white/10'
                     }`}
                   >
-                    自定义连接
+                    自定义
                   </button>
                 </div>
               </div>
@@ -2096,12 +2129,38 @@ export const SettingsPage: React.FC = () => {
       {pickerState && (
         <RemoteTargetPickerModal
           open={true}
-          title={pickerState.mode === 'sync' ? '选择增量同步资料库与目录' : '选择全量备份资料库与目录'}
+          mode={pickerState.mode === 'font' ? 'file' : 'directory'}
+          fileExtensions={pickerState.mode === 'font' ? ['.ttf', '.otf', '.woff2'] : []}
+          availableSources={
+            pickerState.mode === 'font'
+              ? sources.filter((s) => s.type === 'seafile' || s.type === 'webdav')
+              : undefined
+          }
+          getSourceSecret={getSourceSecret}
+          title={
+            pickerState.mode === 'font'
+              ? '从文件源提取字体（.ttf / .otf / .woff2）'
+              : pickerState.mode === 'sync'
+                ? '选择增量同步资料库与目录'
+                : '选择全量备份资料库与目录'
+          }
           source={pickerState.source}
           secret={pickerState.secret}
           initialRepoId={pickerState.initialRepoId}
           initialDir={pickerState.initialDir}
           onClose={() => setPickerState(null)}
+          onSelectFile={async ({ source: src, secret: sec, repoId: rid, entry }) => {
+            const adapter = createRemoteAdapter(
+              src,
+              sec,
+              undefined,
+              src.type === 'seafile' ? rid || src.repoId : undefined
+            );
+            const bytes = await adapter.read(entry.path, { limit: 32 * 1024 * 1024 });
+            const rec = await addCustomFont(entry.name, bytes);
+            showToast(`已从云端提取并导入字体「${rec.name}」`);
+            setPickerState(null);
+          }}
           onConfirm={(sel) => {
             if (pickerState.mode === 'sync') {
               updateSyncConfig({

@@ -175,20 +175,21 @@ export const LibraryPage: React.FC = () => {
             type="button"
             onClick={() => directInputRef.current?.click()}
             disabled={importing}
-            className="flex items-center gap-1 px-3 py-2 rounded-full app-card border text-xs font-semibold active:scale-95 transition"
+            className="p-2 rounded-full app-card border active:scale-95 transition shrink-0"
+            aria-label="直接阅读"
             title="不导入书架直接阅读"
           >
-            <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
-            <span>直读</span>
+            <FolderOpen className="w-4 h-4 text-amber-600" />
           </button>
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={importing}
-            className="flex items-center gap-1 px-3 py-2 rounded-full bg-amber-600 hover:bg-amber-700 active:scale-95 transition text-white text-xs font-semibold shadow-sm"
+            className="p-2 rounded-full bg-amber-600 hover:bg-amber-700 active:scale-95 transition text-white shadow-sm shrink-0"
+            aria-label={importing ? importLabel || '导入中' : t(locale, 'importBook')}
+            title={t(locale, 'importBook')}
           >
-            <FilePlus2 className="w-3.5 h-3.5" />
-            <span>{importing ? importLabel || '处理中...' : t(locale, 'importBook')}</span>
+            <FilePlus2 className={`w-4 h-4 ${importing ? 'animate-pulse' : ''}`} />
           </button>
           <input
             ref={directInputRef}

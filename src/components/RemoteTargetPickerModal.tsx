@@ -3,6 +3,8 @@ import {
   ArrowUp,
   Check,
   Database,
+  Download,
+  FileType2,
   Folder,
   FolderPlus,
   Lock,
@@ -23,27 +25,46 @@ export interface RemoteTargetSelection {
   directory: string;
 }
 
+export interface RemoteFileSelection {
+  source: SourceProfile;
+  secret: string;
+  repoId: string;
+  entry: RemoteEntry;
+}
+
 interface RemoteTargetPickerModalProps {
   open: boolean;
   title: string;
+  mode?: 'directory' | 'file';
+  fileExtensions?: string[];
   source: SourceProfile;
   secret: string;
+  availableSources?: SourceProfile[];
+  getSourceSecret?: (sourceId: string) => Promise<string>;
   initialRepoId?: string;
   initialDir?: string;
-  onConfirm: (selection: RemoteTargetSelection) => void;
+  onConfirm?: (selection: RemoteTargetSelection) => void;
+  onSelectFile?: (selection: RemoteFileSelection) => Promise<void> | void;
   onClose: () => void;
 }
 
 export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = ({
   open,
   title,
+  mode = 'directory',
+  fileExtensions = [],
   source,
   secret,
+  availableSources,
+  getSourceSecret,
   initialRepoId,
   initialDir,
   onConfirm,
+  onSelectFile,
   onClose,
 }) => {
+  const [activeSource, setActiveSource] = useState<SourceProfile>(source);
+  const [activeSecret, setActiveSecret] = useState<string>(secret);
   const [repos, setRepos] = useState<SeafileRepoInfo[]>([]);
   const [showRepos, setShowRepos] = useState(false);
   const [repoId, setRepoId] = useState(initialRepoId || source.repoId || '');
@@ -51,16 +72,23 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
   const [currentPath, setCurrentPath] = useState(initialDir || '/');
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  const [pickingPath, setPickingPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [newDirName, setNewDirName] = useState('');
   const [creatingDir, setCreatingDir] = useState(false);
 
-  const loadRepos = async () => {
-    if (source.type !== 'seafile') return;
+  const matchesFileExt = (name: string) => {
+    if (fileExtensions.length === 0) return true;
+    const lower = name.toLowerCase();
+    return fileExtensions.some((ext) => lower.endsWith(ext.toLowerCase()));
+  };
+
+  const loadRepos = async (src = activeSource, sec = activeSecret) => {
+    if (src.type !== 'seafile') return;
     setLoading(true);
     setError(null);
     try {
-      const list = await fetchSeafileRepos({ baseUrl: source.baseUrl, token: secret });
+      const list = await fetchSeafileRepos({ baseUrl: src.baseUrl, token: sec });
       setRepos(list);
       setShowRepos(true);
       setEntries([]);
@@ -71,40 +99,57 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
     }
   };
 
-  const loadDir = async (dir: string, overrideRepoId?: string) => {
+  const loadDir = async (
+    dir: string,
+    overrideRepoId?: string,
+    src = activeSource,
+    sec = activeSecret
+  ) => {
     setLoading(true);
     setError(null);
     try {
       const targetRepo = overrideRepoId ?? repoId;
-      if (source.type === 'seafile' && !targetRepo) {
-        await loadRepos();
+      if (src.type === 'seafile' && !targetRepo) {
+        await loadRepos(src, sec);
         return;
       }
       const adapter = createRemoteAdapter(
-        source,
-        secret,
+        src,
+        sec,
         undefined,
-        source.type === 'seafile' ? targetRepo : undefined
+        src.type === 'seafile' ? targetRepo : undefined
       );
       const list = await adapter.list(dir);
-      const dirsOnly = list
-        .filter((e) => e.kind === 'directory')
-        .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-      setEntries(dirsOnly);
+      const filtered = list
+        .filter((e) =>
+          mode === 'file'
+            ? e.kind === 'directory' || matchesFileExt(e.name)
+            : e.kind === 'directory'
+        )
+        .sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+          return a.name.localeCompare(b.name, undefined, { numeric: true });
+        });
+      setEntries(filtered);
       setCurrentPath(safePath(dir));
       setShowRepos(false);
     } catch (err) {
-      // If initialDir doesn't exist yet, fall back to root
       if (dir !== '/') {
         try {
           const adapter = createRemoteAdapter(
-            source,
-            secret,
+            src,
+            sec,
             undefined,
-            source.type === 'seafile' ? (overrideRepoId ?? repoId) : undefined
+            src.type === 'seafile' ? (overrideRepoId ?? repoId) : undefined
           );
           const rootList = await adapter.list('/');
-          setEntries(rootList.filter((e) => e.kind === 'directory'));
+          setEntries(
+            rootList.filter((e) =>
+              mode === 'file'
+                ? e.kind === 'directory' || matchesFileExt(e.name)
+                : e.kind === 'directory'
+            )
+          );
           setCurrentPath('/');
           setShowRepos(false);
           setLoading(false);
@@ -121,23 +166,48 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
 
   useEffect(() => {
     if (!open) return;
+    setActiveSource(source);
+    setActiveSecret(secret);
     const initRepo = initialRepoId || source.repoId || '';
     setRepoId(initRepo);
     setRepoName('');
     setNewDirName('');
     setError(null);
+    setPickingPath(null);
     if (source.type === 'seafile' && !initRepo) {
-      void loadRepos();
+      void loadRepos(source, secret);
     } else {
-      void loadDir(initialDir || '/', initRepo);
+      void loadDir(initialDir || '/', initRepo, source, secret);
     }
   }, [open, source.id, initialRepoId]);
 
   if (!open) return null;
 
+  const handleSwitchSource = async (nextSrc: SourceProfile) => {
+    if (!getSourceSecret) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const nextSec = await getSourceSecret(nextSrc.id);
+      setActiveSource(nextSrc);
+      setActiveSecret(nextSec);
+      const nextRepo = nextSrc.type === 'seafile' ? nextSrc.repoId || '' : '';
+      setRepoId(nextRepo);
+      setRepoName('');
+      if (nextSrc.type === 'seafile' && !nextRepo) {
+        await loadRepos(nextSrc, nextSec);
+      } else {
+        await loadDir('/', nextRepo, nextSrc, nextSec);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换文件源失败');
+      setLoading(false);
+    }
+  };
+
   const handleGoParent = () => {
     if (currentPath === '/') {
-      if (source.type === 'seafile') void loadRepos();
+      if (activeSource.type === 'seafile') void loadRepos();
       return;
     }
     const segs = currentPath.split('/').filter(Boolean);
@@ -153,10 +223,10 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
     try {
       const target = safePath(`${currentPath}/${clean}`);
       const adapter = createRemoteAdapter(
-        source,
-        secret,
+        activeSource,
+        activeSecret,
         undefined,
-        source.type === 'seafile' ? repoId : undefined
+        activeSource.type === 'seafile' ? repoId : undefined
       );
       await adapter.createDirectory(target);
       setNewDirName('');
@@ -175,7 +245,7 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
           <div className="min-w-0">
             <h3 className="text-sm font-bold truncate">{title}</h3>
             <p className="text-[11px] opacity-60 truncate">
-              {source.name} ({source.type.toUpperCase()})
+              {activeSource.name} ({activeSource.type.toUpperCase()})
               {repoName ? ` · ${repoName}` : repoId ? ` · ${repoId.slice(0, 8)}...` : ''}
             </p>
           </div>
@@ -183,6 +253,26 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
             <X className="w-4 h-4" />
           </button>
         </header>
+
+        {/* Source Switcher Pills (when multiple sources available in file mode) */}
+        {availableSources && availableSources.length > 1 && (
+          <div className="px-3 pt-2.5 flex items-center gap-1.5 overflow-x-auto">
+            {availableSources.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => void handleSwitchSource(s)}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                  activeSource.id === s.id
+                    ? 'bg-amber-600 text-white'
+                    : 'bg-black/5 dark:bg-white/10'
+                }`}
+              >
+                {s.name}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="p-3 border-b border-black/5 dark:border-white/10 flex items-center gap-2">
           {!showRepos && (
@@ -198,13 +288,13 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
           <div className="flex-1 min-w-0 text-xs font-mono truncate px-2 py-1.5 rounded-xl bg-black/5 dark:bg-white/5">
             {showRepos ? '选择 Seafile 资料库' : currentPath}
           </div>
-          {source.type === 'seafile' && !showRepos && (
+          {activeSource.type === 'seafile' && !showRepos && (
             <button
               type="button"
               onClick={() => void loadRepos()}
-              className="px-2.5 py-1.5 rounded-xl bg-amber-500/15 text-amber-600 text-xs font-semibold shrink-0"
+              className="px-2.5 py-1.5 rounded-xl bg-amber-500/15 text-amber-600 text-xs font-semibold whitespace-nowrap shrink-0"
             >
-              切换资料库
+              切换库
             </button>
           )}
           <button
@@ -252,23 +342,67 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
               </button>
             ))
           ) : entries.length === 0 ? (
-            <div className="py-10 text-center text-xs opacity-60">当前目录下暂无子文件夹，可直接使用或新建子目录</div>
+            <div className="py-10 text-center text-xs opacity-60">
+              {mode === 'file'
+                ? '当前目录下暂无匹配的字体文件（支持 .ttf / .otf / .woff2）'
+                : '当前目录下暂无子文件夹，可直接使用或新建子目录'}
+            </div>
           ) : (
-            entries.map((entry) => (
-              <button
-                key={entry.path}
-                type="button"
-                onClick={() => void loadDir(entry.path)}
-                className="w-full flex items-center gap-3 p-3 rounded-2xl bg-black/[0.03] dark:bg-white/[0.04] hover:bg-amber-500/10 text-left transition"
-              >
-                <Folder className="w-4 h-4 text-amber-600 shrink-0" />
-                <span className="text-sm font-medium truncate">{entry.name}</span>
-              </button>
-            ))
+            entries.map((entry) =>
+              entry.kind === 'directory' ? (
+                <button
+                  key={entry.path}
+                  type="button"
+                  onClick={() => void loadDir(entry.path)}
+                  className="w-full flex items-center gap-3 p-3 rounded-2xl bg-black/[0.03] dark:bg-white/[0.04] hover:bg-amber-500/10 text-left transition"
+                >
+                  <Folder className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span className="text-sm font-medium truncate">{entry.name}</span>
+                </button>
+              ) : (
+                <button
+                  key={entry.path}
+                  type="button"
+                  disabled={pickingPath !== null}
+                  onClick={async () => {
+                    if (!onSelectFile) return;
+                    setPickingPath(entry.path);
+                    setError(null);
+                    try {
+                      await onSelectFile({
+                        source: activeSource,
+                        secret: activeSecret,
+                        repoId,
+                        entry,
+                      });
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : '提取文件失败');
+                    } finally {
+                      setPickingPath(null);
+                    }
+                  }}
+                  className="w-full flex items-center justify-between gap-3 p-3 rounded-2xl bg-amber-500/10 hover:bg-amber-500/20 text-left transition"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <FileType2 className="w-4 h-4 text-amber-600 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{entry.name}</div>
+                      {entry.size !== null && (
+                        <div className="text-[10px] opacity-60">{formatBytes(entry.size)}</div>
+                      )}
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-[11px] font-semibold flex items-center gap-1 shrink-0 whitespace-nowrap">
+                    <Download className="w-3 h-3" />
+                    {pickingPath === entry.path ? '导入中...' : '提取'}
+                  </span>
+                </button>
+              )
+            )
           )}
         </div>
 
-        {!showRepos && (
+        {!showRepos && mode === 'directory' && onConfirm && (
           <div className="p-3 border-t border-black/10 dark:border-white/10 space-y-2.5">
             <div className="flex items-center gap-2">
               <input
@@ -282,7 +416,7 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
                 type="button"
                 disabled={creatingDir || !newDirName.trim()}
                 onClick={() => void handleCreateDir()}
-                className="px-3 py-2 rounded-xl bg-black/10 dark:bg-white/10 text-xs font-semibold flex items-center gap-1 disabled:opacity-40 shrink-0"
+                className="px-3 py-2 rounded-xl bg-black/10 dark:bg-white/10 text-xs font-semibold flex items-center gap-1 disabled:opacity-40 whitespace-nowrap shrink-0"
               >
                 <FolderPlus className="w-3.5 h-3.5" />
                 新建
@@ -293,7 +427,7 @@ export const RemoteTargetPickerModal: React.FC<RemoteTargetPickerModalProps> = (
               disabled={currentPath === '/'}
               onClick={() =>
                 onConfirm({
-                  sourceId: source.id !== '__custom__' ? source.id : undefined,
+                  sourceId: activeSource.id !== '__custom__' ? activeSource.id : undefined,
                   repoId,
                   repoName: repoName || undefined,
                   directory: currentPath,
