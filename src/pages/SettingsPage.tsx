@@ -587,9 +587,11 @@ export const SettingsPage: React.FC = () => {
           ttsPronunciationRules,
           vocabulary,
           readingStats,
+          customFonts,
           secrets,
         },
         readBookBytes: (id) => readBinaryFile(`books/${id}.bin`),
+        readFontBytes: (id) => readBinaryFile(`fonts/${id}.bin`),
       });
       await updateBackupConfig({ lastBackupAt: entry.createdAt });
       showToast(`全量备份成功：${entry.fileName}`);
@@ -642,17 +644,21 @@ export const SettingsPage: React.FC = () => {
     setBackupBusy(true);
     try {
       const adapter = await getBackupAdapter();
-      const { snapshot, downloadedBooks } = await restoreFullBackup({
+      const { snapshot, downloadedBooks, downloadedFonts } = await restoreFullBackup({
         adapter,
         backupDir: backupConfig.backupDir,
         fileName,
         selection,
         hasBookBytes: async (id) => (await readBinaryFile(`books/${id}.bin`)) !== null,
         writeBookBytes: (id, bytes) => writeBinaryFile(`books/${id}.bin`, bytes),
+        hasFontBytes: async (id) => customFonts.some((f) => f.id === id),
+        writeFontBytes: async (font, bytes) => {
+          await addCustomFont(font.fileName || `${font.name}.ttf`, bytes);
+        },
       });
       await applyRestoredSnapshot(snapshot, mode, selection);
       showToast(
-        `还原完成！书籍 ${selection.books ? snapshot.books?.length || 0 : 0}（下载 ${downloadedBooks}）、源 ${selection.sources ? snapshot.sources?.length || 0 : 0}、AI/语音 ${selection.providers ? snapshot.providers?.length || 0 : 0}`
+        `还原完成！书籍 ${selection.books ? snapshot.books?.length || 0 : 0}（下载 ${downloadedBooks}）、字体 ${downloadedFonts}、源 ${selection.sources ? snapshot.sources?.length || 0 : 0}、AI/语音 ${selection.providers ? snapshot.providers?.length || 0 : 0}`
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : '恢复备份失败');
@@ -2160,6 +2166,35 @@ export const SettingsPage: React.FC = () => {
                   浏览选库/目录
                 </button>
               </div>
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(backupConfig.autoEnabled)}
+                    onChange={(e) => void updateBackupConfig({ autoEnabled: e.target.checked })}
+                    className="accent-amber-600"
+                  />
+                  <span>定时自动备份</span>
+                </label>
+                <select
+                  value={backupConfig.autoIntervalMinutes || 30}
+                  onChange={(e) =>
+                    void updateBackupConfig({ autoIntervalMinutes: Number(e.target.value) || 30 })
+                  }
+                  className="px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 text-xs outline-none"
+                >
+                  <option value={30}>每 30 分钟</option>
+                  <option value={60}>每 1 小时</option>
+                  <option value={180}>每 3 小时</option>
+                  <option value={360}>每 6 小时</option>
+                  <option value={720}>每 12 小时</option>
+                  <option value={1440}>每 24 小时</option>
+                  <option value={4320}>每 3 天</option>
+                  <option value={7200}>每 5 天</option>
+                  <option value={10080}>每 7 天</option>
+                  <option value={43200}>每 30 天</option>
+                </select>
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -2191,10 +2226,10 @@ export const SettingsPage: React.FC = () => {
                       <span className="truncate">{previewSummary.fileName}</span>
                     </div>
                     <div className="opacity-80 mt-1">
-                      书籍 {previewSummary.bookCount} · 书签 {previewSummary.bookmarkCount} · 批注{' '}
-                      {previewSummary.annotationCount} · 文件源 {previewSummary.sourceCount} · AI/语音{' '}
-                      {previewSummary.providerCount} · 凭据密钥 {previewSummary.secretCount} · 净化规则{' '}
-                      {previewSummary.cleaningRuleCount}
+                      书籍 {previewSummary.bookCount} · 字体 {previewSummary.fontCount || 0} · 书签{' '}
+                      {previewSummary.bookmarkCount} · 批注 {previewSummary.annotationCount} · 文件源/书源{' '}
+                      {previewSummary.sourceCount} · AI/语音 {previewSummary.providerCount} · 凭据密钥{' '}
+                      {previewSummary.secretCount} · 净化规则 {previewSummary.cleaningRuleCount}
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-amber-500/20">

@@ -6,6 +6,7 @@ import type {
   BookmarkRecord,
   BookRecord,
   ContentCleaningConfig,
+  CustomFontRecord,
   ProviderProfile,
   ReadingStatsState,
   SourceProfile,
@@ -473,6 +474,7 @@ export interface FullBackupSnapshot {
   ttsPronunciationRules?: TtsPronunciationRule[];
   vocabulary?: VocabularyItem[];
   readingStats?: ReadingStatsState;
+  customFonts?: CustomFontRecord[];
   secrets?: Record<string, string>;
 }
 
@@ -515,6 +517,7 @@ export interface BackupSnapshotSummary {
   providerCount: number;
   secretCount: number;
   cleaningRuleCount: number;
+  fontCount?: number;
 }
 
 function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
@@ -600,6 +603,25 @@ export function normalizeBackupSnapshot(raw: unknown): FullBackupSnapshot {
       updatedAt: createdAt,
     }));
 
+  // 2b. Desktop Reader Book-Source Platforms (xlp-local-reader-sources-v1 / obj.readerSources)
+  const rawReaderSources = Array.isArray(obj.readerSources)
+    ? (obj.readerSources as Array<Record<string, unknown>>)
+    : safeJsonParse<Array<Record<string, unknown>>>(ls['xlp-local-reader-sources-v1'], []);
+  for (const rs of rawReaderSources) {
+    if (!rs || typeof rs.id !== 'string' || typeof rs.baseUrl !== 'string') continue;
+    if (sources.some((x) => x.id === rs.id)) continue;
+    sources.push({
+      id: String(rs.id),
+      name: String(rs.name || rs.baseUrl),
+      type: 'reader',
+      baseUrl: String(rs.baseUrl),
+      rootPath: '/',
+      readerVersion: rs.version === 'v3' || rs.version === 'pro' ? rs.version : 'auto',
+      username: typeof rs.username === 'string' ? rs.username : undefined,
+      updatedAt: createdAt,
+    });
+  }
+
   // 3. AI & TTS Provider Profiles (xlp-next:provider-profiles)
   const rawProviders = safeJsonParse<Array<Record<string, unknown>>>(
     ls['xlp-next:provider-profiles'],
@@ -624,6 +646,47 @@ export function normalizeBackupSnapshot(raw: unknown): FullBackupSnapshot {
         updatedAt: createdAt,
       };
     });
+
+  // 3b. Desktop Web Reading Mode Dedicated AI Models (obj.readingAi / xlp-local-reading-ai-v1)
+  const rawReadingAi =
+    obj.readingAi && Array.isArray((obj.readingAi as Record<string, unknown>).profiles)
+      ? ((obj.readingAi as Record<string, unknown>).profiles as Array<Record<string, unknown>>)
+      : safeJsonParse<Array<Record<string, unknown>>>(ls['xlp-local-reading-ai-v1'], []);
+  for (const rp of rawReadingAi) {
+    if (!rp || typeof rp.id !== 'string' || typeof rp.model !== 'string') continue;
+    if (providers.some((x) => x.id === rp.id)) continue;
+    const proto = String(rp.protocol || 'openai');
+    const model = String(rp.model || '');
+    providers.push({
+      id: String(rp.id),
+      name: `[阅读] ${String(rp.name || model)}`,
+      purpose: 'ai',
+      protocol: mapDesktopProviderProtocol(proto, 'chat', model),
+      baseUrl: String(rp.endpoint || ''),
+      model,
+      speed: 1,
+      format: 'mp3',
+      updatedAt: createdAt,
+    });
+    if (!secrets[`provider:${rp.id}`] && typeof rp.reuseProviderId === 'string' && secrets[`provider:${rp.reuseProviderId}`]) {
+      secrets[`provider:${rp.id}`] = secrets[`provider:${rp.reuseProviderId}`];
+    }
+  }
+
+  // 3c. Desktop Uploaded Custom Fonts (obj.customFonts)
+  const rawFonts = Array.isArray(obj.customFonts)
+    ? (obj.customFonts as Array<Record<string, unknown>>)
+    : [];
+  const customFonts: CustomFontRecord[] = rawFonts
+    .filter((f) => f && typeof f.id === 'string' && typeof f.name === 'string')
+    .map((f) => ({
+      id: String(f.id),
+      name: String(f.name),
+      fileName: String(f.fileName || `${f.name}.ttf`),
+      format:
+        f.format === 'woff2' || f.format === 'opentype' ? f.format : 'truetype',
+      addedAt: String(f.addedAt || createdAt),
+    }));
 
   // 4. Cleaning Rules, Subscriptions, TTS Pronunciation & Vocabulary
   const cleaningConfig =
@@ -731,6 +794,7 @@ export function normalizeBackupSnapshot(raw: unknown): FullBackupSnapshot {
     cleaningConfig,
     ttsPronunciationRules,
     vocabulary,
+    customFonts,
     secrets,
   };
 }
@@ -740,6 +804,7 @@ export async function runFullBackup(params: {
   config: BackupConfig;
   snapshot: FullBackupSnapshot;
   readBookBytes: (bookId: string) => Promise<Uint8Array | null>;
+  readFontBytes?: (fontId: string) => Promise<Uint8Array | null>;
   signal?: AbortSignal;
 }): Promise<BackupIndexEntry> {
   const dir = safePath(params.config.backupDir || '/xlp-reader-backup');
@@ -757,6 +822,26 @@ export async function runFullBackup(params: {
       const bytes = await params.readBookBytes(book.id);
       if (bytes && bytes.byteLength <= MAX_BOOK_BYTES) {
         await params.adapter.writeImmutable(`${booksDir}/${targetName}`, bytes, {
+          signal: params.signal,
+        });
+      }
+    }
+  }
+
+  // Deduplicated custom font binaries under <backupDir>/fonts/
+  if (params.readFontBytes && Array.isArray(params.snapshot.customFonts) && params.snapshot.customFonts.length > 0) {
+    const fontsDir = safePath(`${dir}/fonts`);
+    await params.adapter.createDirectory(fontsDir, { signal: params.signal }).catch(() => {});
+    const existingFonts = new Set(
+      (await params.adapter.list(fontsDir, params.signal).catch(() => [])).map((e) => e.name)
+    );
+    for (const font of params.snapshot.customFonts) {
+      params.signal?.throwIfAborted();
+      const targetName = `${font.id}.bin`;
+      if (existingFonts.has(targetName)) continue;
+      const fbytes = await params.readFontBytes(font.id);
+      if (fbytes && fbytes.byteLength > 0 && fbytes.byteLength <= 32 * 1024 * 1024) {
+        await params.adapter.writeImmutable(`${fontsDir}/${targetName}`, fbytes, {
           signal: params.signal,
         });
       }
@@ -836,6 +921,7 @@ export async function inspectFullBackup(params: {
     cleaningRuleCount: Array.isArray(snapshot.cleaningConfig?.rules)
       ? snapshot.cleaningConfig!.rules.length
       : 0,
+    fontCount: Array.isArray(snapshot.customFonts) ? snapshot.customFonts.length : 0,
   };
 }
 
@@ -908,8 +994,10 @@ export async function restoreFullBackup(params: {
   selection?: Partial<RestoreSelection>;
   writeBookBytes: (bookId: string, bytes: Uint8Array) => Promise<void>;
   hasBookBytes: (bookId: string) => Promise<boolean>;
+  writeFontBytes?: (font: CustomFontRecord, bytes: Uint8Array) => Promise<void>;
+  hasFontBytes?: (fontId: string) => Promise<boolean>;
   signal?: AbortSignal;
-}): Promise<{ snapshot: FullBackupSnapshot; downloadedBooks: number }> {
+}): Promise<{ snapshot: FullBackupSnapshot; downloadedBooks: number; downloadedFonts: number }> {
   const dir = safePath(params.backupDir || '/xlp-reader-backup');
   const raw = await params.adapter.read(`${dir}/${params.fileName}`, {
     signal: params.signal,
@@ -917,6 +1005,7 @@ export async function restoreFullBackup(params: {
   });
   const snapshot = normalizeBackupSnapshot(JSON.parse(decodeUtf8(raw)));
   let downloadedBooks = 0;
+  let downloadedFonts = 0;
 
   const includeBooks = params.selection?.books !== false;
   if (includeBooks) {
@@ -940,5 +1029,27 @@ export async function restoreFullBackup(params: {
     }
   }
 
-  return { snapshot, downloadedBooks };
+  const includeFonts = params.selection?.presets !== false;
+  if (includeFonts && params.writeFontBytes && Array.isArray(snapshot.customFonts)) {
+    const fontsDir = safePath(`${dir}/fonts`);
+    for (const font of snapshot.customFonts) {
+      params.signal?.throwIfAborted();
+      if (!font?.id) continue;
+      if (params.hasFontBytes && (await params.hasFontBytes(font.id))) continue;
+      try {
+        const bytes = await params.adapter.read(`${fontsDir}/${font.id}.bin`, {
+          signal: params.signal,
+          limit: 32 * 1024 * 1024,
+        });
+        if (bytes.byteLength > 0) {
+          await params.writeFontBytes(font, bytes);
+          downloadedFonts++;
+        }
+      } catch {
+        // Font binary may not exist remotely
+      }
+    }
+  }
+
+  return { snapshot, downloadedBooks, downloadedFonts };
 }
