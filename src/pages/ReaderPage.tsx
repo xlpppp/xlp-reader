@@ -4,8 +4,10 @@ import {
   Bookmark,
   BookmarkPlus,
   BookMarked,
+  Copy,
   Download,
   Headphones,
+  Languages,
   List,
   MessageSquareText,
   Search,
@@ -17,6 +19,10 @@ import {
 import mermaid from 'mermaid';
 import { useAppStore } from '../stores/app-store';
 import { BUILTIN_TXT_CHAPTER_PRESETS, parseBook } from '../core/engines/book-parser';
+import {
+  convertChineseScript,
+  convertChineseScriptInHtml,
+} from '../core/engines/content-cleaner';
 import { runAiAnalysis, splitTextIntoSpeechSegments } from '../core/ai-tts/providers';
 import {
   exportBookNotesJson,
@@ -60,6 +66,7 @@ export const ReaderPage: React.FC = () => {
     removeVocabularyItem,
     recordReadingSeconds,
     updateTypography,
+    updateCleaningConfig,
     applyPreset,
     getProviderSecret,
     setAudioQueue,
@@ -251,7 +258,19 @@ export const ReaderPage: React.FC = () => {
   }, [parsed, chapterIdx, theme.isDark, activeTypography.readingMode]);
 
   const totalChapters = parsed?.chapters.length || 1;
-  const currentChapter = loadedChapter || parsed?.chapters[chapterIdx];
+  const rawCurrentChapter = loadedChapter || parsed?.chapters[chapterIdx];
+  const scriptMode = cleaningConfig.scriptConversion || 'none';
+  const currentChapter = useMemo(() => {
+    if (!rawCurrentChapter || scriptMode === 'none') return rawCurrentChapter;
+    return {
+      ...rawCurrentChapter,
+      title: convertChineseScript(rawCurrentChapter.title, scriptMode),
+      text: convertChineseScript(rawCurrentChapter.text, scriptMode),
+      html: rawCurrentChapter.html
+        ? convertChineseScriptInHtml(rawCurrentChapter.html, scriptMode)
+        : rawCurrentChapter.html,
+    };
+  }, [rawCurrentChapter, scriptMode]);
 
   // Lazy-load current chapter (and prefetch next chapter) for instant EPUB/MOBI rendering
   useEffect(() => {
@@ -555,6 +574,14 @@ export const ReaderPage: React.FC = () => {
     }
   };
 
+  const handleTranslateAi = async (targetLang: 'zh' | 'en') => {
+    const prompt =
+      targetLang === 'zh'
+        ? '请将以下文本准确、流畅地翻译为简体中文。保留原有段落结构，仅输出译文，不要附加多余解释。'
+        : 'Translate the following text accurately and naturally into English. Preserve paragraph structure and output only the translation.';
+    await handleRunAi(prompt);
+  };
+
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q || !parsed || parsed.format === 'pdf') return [];
@@ -808,6 +835,28 @@ export const ReaderPage: React.FC = () => {
               批注
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              setDrawer('ai');
+              void handleTranslateAi('zh');
+            }}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-600"
+          >
+            <Languages className="w-3.5 h-3.5" />
+            译中文
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDrawer('ai');
+              void handleTranslateAi('en');
+            }}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-indigo-500/15 text-indigo-600"
+          >
+            <Languages className="w-3.5 h-3.5" />
+            译英文
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -1355,6 +1404,39 @@ export const ReaderPage: React.FC = () => {
             </div>
           )}
 
+          {/* Instant Traditional / Simplified Chinese Toggle */}
+          <div className="space-y-1.5 pt-1">
+            <div className="text-[11px] opacity-65">简繁转换（实时生效）</div>
+            <div className="grid grid-cols-3 gap-2">
+              {([
+                ['none', '原样'],
+                ['t2s', '繁 → 简'],
+                ['s2t', '简 → 繁'],
+              ] as const).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => {
+                    updateCleaningConfig({ scriptConversion: mode });
+                    showToast(
+                      mode === 'none'
+                        ? '已恢复原文繁简'
+                        : mode === 't2s'
+                          ? '已切换为简体中文'
+                          : '已切换为繁体中文'
+                    );
+                  }}
+                  className={`py-1.5 rounded-xl border text-xs ${
+                    scriptMode === mode ? 'border-amber-500 bg-amber-500/15 font-semibold' : ''
+                  }`}
+                  style={{ borderColor: scriptMode === mode ? undefined : theme.border }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Toggles */}
           <div className="grid grid-cols-2 gap-2 text-xs pt-1">
             <label className="flex items-center gap-2">
@@ -1495,8 +1577,26 @@ export const ReaderPage: React.FC = () => {
           </div>
           <div className="p-4 space-y-3 overflow-y-auto flex-1">
             <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleTranslateAi('zh')}
+                disabled={aiLoading}
+                className="px-3 py-1.5 rounded-full text-xs bg-emerald-500/15 text-emerald-600 font-semibold flex items-center gap-1"
+              >
+                <Languages className="w-3.5 h-3.5" />
+                译为中文
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleTranslateAi('en')}
+                disabled={aiLoading}
+                className="px-3 py-1.5 rounded-full text-xs bg-indigo-500/15 text-indigo-600 font-semibold flex items-center gap-1"
+              >
+                <Languages className="w-3.5 h-3.5" />
+                译为英文
+              </button>
               {(selectedQuote
-                ? ['精准翻译选中内容', '通俗解释这段话的含义', '分析这句话在上下文中的作用']
+                ? ['通俗解释这段话的含义', '分析这句话在上下文中的作用']
                 : ['总结本章核心要点', '提炼关键人物与概念', '用通俗语言解释难点']
               ).map((q) => (
                 <button
@@ -1556,7 +1656,20 @@ export const ReaderPage: React.FC = () => {
                     <p className="mt-2 whitespace-pre-wrap opacity-70">{aiReply.reasoning}</p>
                   </details>
                 )}
-                <div className="rounded-2xl p-3.5 bg-black/5 dark:bg-white/5 text-xs leading-relaxed whitespace-pre-wrap">
+                <div className="rounded-2xl p-3.5 bg-black/5 dark:bg-white/5 text-xs leading-relaxed whitespace-pre-wrap relative">
+                  <div className="flex justify-end mb-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(aiReply.text);
+                        showToast('已复制结果');
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/10 dark:bg-white/10 text-[11px] opacity-80 hover:opacity-100"
+                    >
+                      <Copy className="w-3 h-3" />
+                      复制
+                    </button>
+                  </div>
                   {aiReply.text}
                 </div>
               </div>
