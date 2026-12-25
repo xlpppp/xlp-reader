@@ -28,40 +28,55 @@ export const RECOMMENDED_MODELS: Record<string, string[]> = {
     'MiniMax/speech-02-turbo',
     'MiniMax/speech-02-hd',
   ],
-  'dashscope-cosyvoice': ['cosyvoice-v3-plus', 'cosyvoice-v2', 'cosyvoice-v1'],
+  'dashscope-cosyvoice': ['cosyvoice-v3-flash', 'cosyvoice-v3-plus', 'cosyvoice-v2', 'cosyvoice-v1'],
   'dashscope-qwen-tts': ['qwen3-tts-flash', 'qwen-tts'],
-  'gemini-tts': ['gemini-2.5-flash-preview-tts'],
+  'gemini-tts': ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'],
   'openai-tts': ['tts-1', 'tts-1-hd', 'gpt-4o-mini-tts'],
   system: ['system-default'],
 };
 
 export const CHINESE_VOICES: Record<string, Array<{ id: string; label: string }>> = {
   'dashscope-minimax': [
-    { id: 'female-shaonv', label: '少女女声 (female-shaonv)' },
     { id: 'female-yujie', label: '御姐女声 (female-yujie)' },
-    { id: 'female-chengshu', label: '成熟女声 (female-chengshu)' },
+    { id: 'female-chengshu', label: '成熟知性女声 (female-chengshu)' },
+    { id: 'female-tianmei', label: '甜美女声 (female-tianmei)' },
+    { id: 'female-shaonv', label: '少女女声 (female-shaonv)' },
+    { id: 'audiobook_female_1', label: '有声书女声 1' },
+    { id: 'audiobook_female_2', label: '有声书女声 2' },
+    { id: 'presenter_female', label: '专业女主播 (presenter_female)' },
     { id: 'male-qn-qingse', label: '青涩男声 (male-qn-qingse)' },
     { id: 'male-qn-jingying', label: '精英男声 (male-qn-jingying)' },
-    { id: 'audiobook_female_1', label: '有声书女声 1' },
     { id: 'audiobook_male_1', label: '有声书男声 1' },
   ],
   'dashscope-cosyvoice': [
-    { id: 'longxiaochun_v2', label: '龙小淳 (温婉女声)' },
-    { id: 'longxiaoxia_v2', label: '龙小夏 (知性女声)' },
-    { id: 'longlaotie_v2', label: '龙老铁 (磁性男声)' },
-    { id: 'longshuo_v2', label: '龙硕 (播音男声)' },
+    { id: 'longqiang_v3', label: '龙嫱 · 浪漫风情/魅惑女声 (v3-flash)' },
+    { id: 'longmiao_v3', label: '龙妙 · 魅惑灵动女声 (v3-flash)' },
+    { id: 'longwan_v3', label: '龙婉 · 知性优雅女声 (v3-flash)' },
+    { id: 'longyuan_v3', label: '龙媛 · 温婉柔美女声 (v3-flash)' },
+    { id: 'longyue_v3', label: '龙悦 · 甜美清亮女声 (v3-flash)' },
+    { id: 'longanhuan', label: '龙安欢 · 活力女声 (v3-plus/flash)' },
+    { id: 'longanyang', label: '龙安洋 · 阳光男声 (v3-plus/flash)' },
+    { id: 'longxiaochun_v2', label: '龙小淳 · 温婉女声 (v2)' },
+    { id: 'longxiaoxia_v2', label: '龙小夏 · 知性女声 (v2)' },
+    { id: 'longlaotie_v2', label: '龙老铁 · 磁性男声 (v2)' },
+    { id: 'longshuo_v2', label: '龙硕 · 播音男声 (v2)' },
   ],
   'dashscope-qwen-tts': [
-    { id: 'Cherry', label: 'Cherry (自然中文女声)' },
-    { id: 'Serena', label: 'Serena (温和中文女声)' },
-    { id: 'Ethan', label: 'Ethan (沉稳中文男声)' },
-    { id: 'Chelsie', label: 'Chelsie (活力中文女声)' },
+    { id: 'Katerina', label: 'Katerina · 御姐磁性女声' },
+    { id: 'Serena', label: 'Serena · 温柔细腻女声' },
+    { id: 'Cherry', label: 'Cherry · 亲切自然女声' },
+    { id: 'Cindy', label: 'Cindy · 娇柔甜美女声' },
+    { id: 'Chelsie', label: 'Chelsie · 活力甜美女声' },
+    { id: 'Ethan', label: 'Ethan · 沉稳中文男声' },
+    { id: 'Vincent', label: 'Vincent · 故事烟嗓男声' },
   ],
   'gemini-tts': [
-    { id: 'Kore', label: 'Kore' },
-    { id: 'Aoede', label: 'Aoede' },
-    { id: 'Charon', label: 'Charon' },
-    { id: 'Puck', label: 'Puck' },
+    { id: 'Aoede', label: 'Aoede · 中文优雅女声' },
+    { id: 'Leda', label: 'Leda · 中文柔美女声' },
+    { id: 'Kore', label: 'Kore · 中文温润女声' },
+    { id: 'Zephyr', label: 'Zephyr · 中文轻盈女声' },
+    { id: 'Puck', label: 'Puck · 中文自然男声' },
+    { id: 'Fenrir', label: 'Fenrir · 中文低沉男声' },
   ],
   'openai-tts': [
     { id: 'alloy', label: 'Alloy' },
@@ -79,10 +94,12 @@ export function defaultBaseUrlForProtocol(protocol: ProviderProfile['protocol'])
     case 'deepseek':
       return 'https://api.deepseek.com/v1';
     case 'gemini':
-    case 'gemini-tts':
       return 'https://generativelanguage.googleapis.com/v1beta';
-    case 'dashscope-minimax':
+    case 'gemini-tts':
+      return 'https://generativelanguage.googleapis.com/v1beta/interactions';
     case 'dashscope-cosyvoice':
+      return 'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer';
+    case 'dashscope-minimax':
     case 'dashscope-qwen-tts':
       return 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation';
     case 'openai':
@@ -286,9 +303,35 @@ export interface TtsSynthesisResult {
   mimeType: string;
 }
 
+function wrapPcm16MonoAsWav(pcm: Uint8Array, sampleRate = 24000): Uint8Array {
+  const header = new ArrayBuffer(44);
+  const v = new DataView(header);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  v.setUint32(4, 36 + pcm.byteLength, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true);
+  v.setUint32(28, sampleRate * 2, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  v.setUint32(40, pcm.byteLength, true);
+  const out = new Uint8Array(44 + pcm.byteLength);
+  out.set(new Uint8Array(header), 0);
+  out.set(pcm, 44);
+  return out;
+}
+
 /**
  * Synthesize speech audio bytes supporting DashScope MiniMax (direct hex/URL string output.audio & base_resp),
- * DashScope Qwen-TTS / CosyVoice, OpenAI-compatible (including local Fish Speech/GPT-SoVITS) and Gemini TTS.
+ * DashScope CosyVoice HTTP SpeechSynthesizer, DashScope Qwen-TTS, Gemini TTS (Interactions & generateContent),
+ * and OpenAI-compatible (including local Fish Speech/GPT-SoVITS).
  */
 export async function synthesizeSpeech(params: {
   profile: ProviderProfile;
@@ -307,6 +350,10 @@ export async function synthesizeSpeech(params: {
       profile.baseUrl || defaultBaseUrlForProtocol('dashscope-minimax'),
       { allowLocalHttp: true }
     ).href;
+    const format = ['mp3', 'wav', 'flac', 'pcm'].includes(profile.format || '')
+      ? (profile.format as string)
+      : 'mp3';
+    const rate = Math.max(0.5, Math.min(2, profile.speed || 1.0));
     const res = await fetcher(endpoint, {
       method: 'POST',
       headers: {
@@ -315,14 +362,17 @@ export async function synthesizeSpeech(params: {
       },
       body: JSON.stringify({
         model: profile.model || 'MiniMax/speech-2.8-turbo',
-        input: { text: cleanText },
-        parameters: {
+        input: {
+          text: cleanText,
           voice_setting: {
-            voice_id: profile.voice || 'female-shaonv',
-            speed: profile.speed || 1.0,
+            voice_id: profile.voice || 'female-yujie',
+            speed: rate,
+            vol: 1,
+            pitch: 0,
           },
           audio_setting: {
-            format: profile.format || 'mp3',
+            format,
+            sample_rate: 32000,
           },
         },
       }),
@@ -348,7 +398,8 @@ export async function synthesizeSpeech(params: {
       output.audio_url ??
       output.demo_audio;
 
-    const mimeType = (profile.format || 'mp3') === 'wav' ? 'audio/wav' : 'audio/mpeg';
+    const mimeType =
+      format === 'wav' ? 'audio/wav' : format === 'flac' ? 'audio/flac' : format === 'pcm' ? 'audio/pcm' : 'audio/mpeg';
 
     if (typeof audioCandidate === 'string' && audioCandidate.trim()) {
       const s = audioCandidate.trim();
@@ -381,9 +432,78 @@ export async function synthesizeSpeech(params: {
     throw new Error('No audio URL or data returned from DashScope MiniMax');
   }
 
-  if (profile.protocol === 'dashscope-qwen-tts' || profile.protocol === 'dashscope-cosyvoice') {
+  if (profile.protocol === 'dashscope-cosyvoice') {
+    const parsedUrl = httpsUrl(
+      profile.baseUrl || defaultBaseUrlForProtocol('dashscope-cosyvoice'),
+      { allowLocalHttp: true }
+    );
+    // Auto-correct legacy multimodal-generation path to CosyVoice HTTP SpeechSynthesizer endpoint
+    if (/\/multimodal-generation\/generation\/?$/i.test(parsedUrl.pathname)) {
+      parsedUrl.pathname = '/api/v1/services/audio/tts/SpeechSynthesizer';
+    }
+    const format = ['mp3', 'wav', 'opus', 'pcm'].includes(profile.format || '')
+      ? (profile.format as string)
+      : 'mp3';
+    const rate = Math.max(0.5, Math.min(2, profile.speed || 1.0));
+    const voice = profile.voice || (profile.model === 'cosyvoice-v3-plus' ? 'longanhuan' : 'longqiang_v3');
+    const res = await fetcher(parsedUrl.href, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: profile.model || 'cosyvoice-v3-flash',
+        input: {
+          text: cleanText,
+          voice,
+          format,
+          rate,
+          ...(format === 'opus' ? { sample_rate: 24000 } : {}),
+        },
+      }),
+      signal,
+    });
+    const ct = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (res.ok && (ct.startsWith('audio/') || ct === 'application/octet-stream')) {
+      const mimeType = ct.startsWith('audio/')
+        ? ct
+        : format === 'wav'
+          ? 'audio/wav'
+          : format === 'opus'
+            ? 'audio/opus'
+            : 'audio/mpeg';
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (!bytes.byteLength) throw new Error('百炼 CosyVoice 返回空音频');
+      return { bytes, mimeType };
+    }
+    const payload = await res.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
+    if (!res.ok) {
+      throw new Error(
+        `百炼 CosyVoice 合成失败 (HTTP ${res.status}): ${String(payload.message || payload.code || '')}`
+      );
+    }
+    if (payload.code) {
+      throw new Error(`百炼 CosyVoice 错误: ${String(payload.message || payload.code)}`);
+    }
+    const output = (payload.output || {}) as Record<string, unknown>;
+    const audioObj = (output.audio || {}) as { url?: string; data?: string };
+    const url = audioObj.url || (typeof output.audio_url === 'string' ? output.audio_url : '');
+    const mimeType = format === 'wav' ? 'audio/wav' : 'audio/mpeg';
+    if (url) {
+      const audioRes = await fetcher(upgradeAliyunOssHttps(url), { signal });
+      if (!audioRes.ok) throw new Error(`下载音频失败 (HTTP ${audioRes.status})`);
+      return { bytes: new Uint8Array(await audioRes.arrayBuffer()), mimeType };
+    }
+    if (audioObj.data) {
+      return { bytes: base64ToBytes(audioObj.data), mimeType };
+    }
+    throw new Error('No audio returned from DashScope CosyVoice');
+  }
+
+  if (profile.protocol === 'dashscope-qwen-tts') {
     const endpoint = httpsUrl(
-      profile.baseUrl || defaultBaseUrlForProtocol(profile.protocol),
+      profile.baseUrl || defaultBaseUrlForProtocol('dashscope-qwen-tts'),
       { allowLocalHttp: true }
     ).href;
     const res = await fetcher(endpoint, {
@@ -393,7 +513,7 @@ export async function synthesizeSpeech(params: {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: profile.model,
+        model: profile.model || 'qwen3-tts-flash',
         input: {
           text: cleanText,
           voice: profile.voice || 'Cherry',
@@ -420,7 +540,100 @@ export async function synthesizeSpeech(params: {
     if (audioObj.data) {
       return { bytes: base64ToBytes(audioObj.data), mimeType: 'audio/wav' };
     }
-    throw new Error('No audio returned from DashScope TTS');
+    throw new Error('No audio returned from DashScope Qwen-TTS');
+  }
+
+  if (profile.protocol === 'gemini-tts') {
+    if (!apiKey.trim()) throw new Error('请先配置 Gemini TTS 的 API Key');
+    const rawEndpoint = profile.baseUrl || defaultBaseUrlForProtocol('gemini-tts');
+    const parsedUrl = httpsUrl(rawEndpoint, { allowLocalHttp: true });
+    const model = profile.model || 'gemini-3.8-flash-tts';
+    const voice = profile.voice || 'Aoede';
+    const useInteractions =
+      /\/interactions\/?$/i.test(parsedUrl.pathname) || /^gemini-3\./i.test(model);
+
+    if (useInteractions) {
+      const url = /\/interactions\/?$/i.test(parsedUrl.pathname)
+        ? parsedUrl.href
+        : `${parsedUrl.href.replace(/\/$/, '')}/interactions`;
+      const res = await fetcher(url, {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': apiKey.trim(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          input: [{ type: 'user_input', content: [{ type: 'text', text: cleanText }] }],
+          response_format: { type: 'audio' },
+          generation_config: { speech_config: [{ voice }] },
+          store: false,
+        }),
+        signal,
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`Gemini TTS 失败 (HTTP ${res.status}): ${errText.slice(0, 220)}`);
+      }
+      const result = await res.json<{
+        status?: string;
+        steps?: Array<{ type?: string; content?: Array<{ type?: string; mime_type?: string; data?: string }> }>;
+      }>();
+      if (result?.status && result.status !== 'completed') {
+        throw new Error(`Gemini TTS 未完成 (${result.status})`);
+      }
+      const blocks = (result?.steps || [])
+        .filter((s) => s?.type === 'model_output' && Array.isArray(s.content))
+        .flatMap((s) => s.content || [])
+        .filter((c) => c?.type === 'audio' && typeof c.data === 'string' && c.data);
+      if (blocks.length === 0) throw new Error('Gemini TTS 未返回音频数据');
+      return {
+        bytes: base64ToBytes(blocks[0].data!),
+        mimeType: blocks[0].mime_type || 'audio/wav',
+      };
+    }
+
+    // Gemini 2.5 generateContent AUDIO modality fallback
+    const base = parsedUrl.href.replace(/\/interactions\/?$/i, '').replace(/\/$/, '');
+    const url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
+    const res = await fetcher(url, {
+      method: 'POST',
+      headers: {
+        'x-goog-api-key': apiKey.trim(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: cleanText }] }],
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
+          },
+        },
+      }),
+      signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Gemini TTS 失败 (HTTP ${res.status}): ${errText.slice(0, 220)}`);
+    }
+    const data = await res.json<{
+      candidates?: Array<{
+        content?: { parts?: Array<{ inlineData?: { mimeType?: string; data?: string } }> };
+      }>;
+    }>();
+    const inline = data?.candidates?.[0]?.content?.parts?.find((p) => p?.inlineData?.data)?.inlineData;
+    if (!inline?.data) throw new Error('Gemini TTS 未返回音频数据');
+    const rawBytes = base64ToBytes(inline.data);
+    const mt = (inline.mimeType || 'audio/wav').toLowerCase();
+    if (mt.includes('pcm') || mt.includes('l16')) {
+      const rateMatch = /rate=(\d+)/i.exec(mt);
+      return {
+        bytes: wrapPcm16MonoAsWav(rawBytes, rateMatch ? Number(rateMatch[1]) : 24000),
+        mimeType: 'audio/wav',
+      };
+    }
+    return { bytes: rawBytes, mimeType: inline.mimeType || 'audio/wav' };
   }
 
   // OpenAI-compatible TTS (also supports local Fish Speech / GPT-SoVITS / CosyVoice endpoints)

@@ -389,24 +389,26 @@ export const SettingsPage: React.FC = () => {
     showToast('已保存 AI / 语音配置');
   };
 
-  const handlePreviewVoice = async () => {
-    if (provPurpose !== 'tts') return;
+  const handlePreviewVoice = async (savedProfile?: ProviderProfile) => {
+    if (!savedProfile && provPurpose !== 'tts') return;
     setTestingVoice(true);
     try {
+      const targetProfile: ProviderProfile = savedProfile || {
+        id: 'preview',
+        name: 'preview',
+        purpose: 'tts',
+        protocol: provProtocol,
+        baseUrl: provUrl.trim() || defaultBaseUrlForProtocol(provProtocol),
+        model: provModel.trim(),
+        voice: provVoice,
+        speed: 1.0,
+        format: provProtocol === 'gemini-tts' ? 'wav' : 'mp3',
+        updatedAt: new Date().toISOString(),
+      };
+      const apiKey = savedProfile ? await getProviderSecret(savedProfile.id) : provKey;
       const result = await synthesizeSpeech({
-        profile: {
-          id: 'preview',
-          name: 'preview',
-          purpose: 'tts',
-          protocol: provProtocol,
-          baseUrl: provUrl.trim() || defaultBaseUrlForProtocol(provProtocol),
-          model: provModel.trim(),
-          voice: provVoice,
-          speed: 1.0,
-          format: 'mp3',
-          updatedAt: new Date().toISOString(),
-        },
-        apiKey: provKey,
+        profile: targetProfile,
+        apiKey,
         text: '你好，这是 Xlp Reader 移动端语音试听测试。',
       });
       const copy = new Uint8Array(result.bytes.byteLength);
@@ -692,7 +694,7 @@ export const SettingsPage: React.FC = () => {
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.4.0 · 支持多阅读书源 (v3/Pro)</p>
+        <p className="text-xs opacity-60">v1.4.6 · 支持多阅读书源 (v3/Pro)</p>
       </header>
 
       {/* Section Tabs */}
@@ -1322,8 +1324,9 @@ export const SettingsPage: React.FC = () => {
                 ) : (
                   <>
                     <option value="dashscope-minimax">阿里云百炼 MiniMax (speech-2.8-turbo/hd)</option>
-                    <option value="dashscope-cosyvoice">阿里云百炼 CosyVoice</option>
+                    <option value="dashscope-cosyvoice">阿里云百炼 CosyVoice (v3-flash / v3-plus)</option>
                     <option value="dashscope-qwen-tts">阿里云百炼 Qwen3-TTS</option>
+                    <option value="gemini-tts">Google Gemini TTS</option>
                     <option value="openai-tts">OpenAI 兼容 / 本地大模型 TTS</option>
                     <option value="system">本机系统语音 (免费离线)</option>
                   </>
@@ -1458,6 +1461,17 @@ export const SettingsPage: React.FC = () => {
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
+                      {p.purpose === 'tts' && p.protocol !== 'system' && (
+                        <button
+                          type="button"
+                          disabled={testingVoice}
+                          onClick={() => void handlePreviewVoice(p)}
+                          className="px-2 py-1 rounded-lg bg-black/5 dark:bg-white/10 text-xs"
+                          title="试听该语音配置"
+                        >
+                          试听
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>

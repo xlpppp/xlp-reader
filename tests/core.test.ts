@@ -183,9 +183,10 @@ describe('cross-device causal journal sync', () => {
   });
 });
 
-describe('AI & TTS DashScope MiniMax compatibility', () => {
-  it('parses direct hex string output.audio from DashScope MiniMax', async () => {
+describe('AI & TTS DashScope MiniMax, CosyVoice & Gemini compatibility', () => {
+  it('sends voice_setting inside input and parses direct hex string output.audio from DashScope MiniMax', async () => {
     const fakeHex = '49443303000000000000'; // ID3 header bytes
+    let capturedBody: Record<string, unknown> = {};
     const res = await synthesizeSpeech({
       profile: {
         id: 'p1',
@@ -194,30 +195,130 @@ describe('AI & TTS DashScope MiniMax compatibility', () => {
         protocol: 'dashscope-minimax',
         baseUrl: 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
         model: 'MiniMax/speech-2.8-turbo',
-        voice: 'female-shaonv',
+        voice: 'female-yujie',
         speed: 1.0,
         format: 'mp3',
         updatedAt: '',
       },
       apiKey: 'sk-test-only',
       text: '测试听书',
-      fetcher: async () => ({
-        ok: true,
-        status: 200,
-        headers: new Headers({ 'content-type': 'application/json' }),
-        async arrayBuffer() {
-          return new ArrayBuffer(0);
-        },
-        async text() {
-          return '';
-        },
-        async json<T>() {
-          return { output: { audio: fakeHex } } as T;
-        },
-      }),
+      fetcher: async (_url, init) => {
+        capturedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+          async text() {
+            return '';
+          },
+          async json<T>() {
+            return { output: { audio: fakeHex } } as T;
+          },
+        };
+      },
     });
+    const input = capturedBody.input as Record<string, unknown>;
+    expect(input.text).toBe('测试听书');
+    expect((input.voice_setting as Record<string, unknown>).voice_id).toBe('female-yujie');
+    expect(capturedBody.parameters).toBeUndefined();
     expect(res.bytes).toEqual(hexToBytes(fakeHex));
     expect(res.mimeType).toBe('audio/mpeg');
+  });
+
+  it('auto-routes DashScope CosyVoice to SpeechSynthesizer and accepts direct binary audio', async () => {
+    let capturedUrl = '';
+    let capturedBody: Record<string, unknown> = {};
+    const fakeMp3 = new Uint8Array([0x49, 0x44, 0x33, 0x03]);
+    const res = await synthesizeSpeech({
+      profile: {
+        id: 'p2',
+        name: 'CosyVoice',
+        purpose: 'tts',
+        protocol: 'dashscope-cosyvoice',
+        baseUrl: 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+        model: 'cosyvoice-v3-plus',
+        voice: 'longanhuan',
+        speed: 1.0,
+        format: 'mp3',
+        updatedAt: '',
+      },
+      apiKey: 'sk-test-only',
+      text: '测试百炼',
+      fetcher: async (url, init) => {
+        capturedUrl = url;
+        capturedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'audio/mpeg' }),
+          async arrayBuffer() {
+            return fakeMp3.buffer;
+          },
+          async text() {
+            return '';
+          },
+          async json<T>() {
+            return {} as T;
+          },
+        };
+      },
+    });
+    expect(capturedUrl).toBe('https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer');
+    expect((capturedBody.input as Record<string, unknown>).voice).toBe('longanhuan');
+    expect(res.bytes).toEqual(fakeMp3);
+    expect(res.mimeType).toBe('audio/mpeg');
+  });
+
+  it('synthesizes speech via Gemini TTS Interactions API', async () => {
+    let capturedUrl = '';
+    const sampleWavBase64 = 'UklGRg==';
+    const res = await synthesizeSpeech({
+      profile: {
+        id: 'p3',
+        name: 'Gemini TTS',
+        purpose: 'tts',
+        protocol: 'gemini-tts',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/interactions',
+        model: 'gemini-3.8-flash-tts',
+        voice: 'Aoede',
+        speed: 1.0,
+        format: 'wav',
+        updatedAt: '',
+      },
+      apiKey: 'AIza-test',
+      text: '测试 Gemini',
+      fetcher: async (url) => {
+        capturedUrl = url;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+          async text() {
+            return '';
+          },
+          async json<T>() {
+            return {
+              status: 'completed',
+              steps: [
+                {
+                  type: 'model_output',
+                  content: [{ type: 'audio', mime_type: 'audio/wav', data: sampleWavBase64 }],
+                },
+              ],
+            } as T;
+          },
+        };
+      },
+    });
+    expect(capturedUrl).toBe('https://generativelanguage.googleapis.com/v1beta/interactions');
+    expect(res.mimeType).toBe('audio/wav');
+    expect(res.bytes.byteLength).toBe(4);
   });
 
   it('lists all Seafile libraries via /api2/repos/', async () => {
