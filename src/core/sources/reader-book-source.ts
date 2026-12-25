@@ -31,6 +31,43 @@ export interface ReaderChapterItem {
   url: string;
 }
 
+const LOCAL_SOURCE_RE = /(?:本地|local|loc_book|127\.0\.0\.1|localhost|192\.168\.|10\.\d+\.|172\.(?:1[6-9]|2\d|3[01])\.)/i;
+
+/**
+ * Priority tier for Reader book sources & search results:
+ *   0 = 本地怡心湖 / 怡心湖 (highest priority)
+ *   1 = Other local book sources (本地 / local / LAN)
+ *   2 = Other remote/online book sources
+ */
+export function readerSourcePriority(name?: string, group?: string, url?: string): 0 | 1 | 2 {
+  const combined = `${name || ''} ${group || ''} ${url || ''}`;
+  if (/怡心湖/.test(combined)) return 0;
+  if (LOCAL_SOURCE_RE.test(combined)) return 1;
+  return 2;
+}
+
+export function isLocalReaderSource(src: Pick<ReaderSourceInfo, 'bookSourceName' | 'bookSourceGroup' | 'bookSourceUrl'>): boolean {
+  return readerSourcePriority(src.bookSourceName, src.bookSourceGroup, src.bookSourceUrl) <= 1;
+}
+
+export function sortReaderSources(sources: ReaderSourceInfo[]): ReaderSourceInfo[] {
+  return sources
+    .map((s, idx) => ({ s, idx, p: readerSourcePriority(s.bookSourceName, s.bookSourceGroup, s.bookSourceUrl) }))
+    .sort((a, b) => {
+      if (a.p !== b.p) return a.p - b.p;
+      if (a.s.enabled !== b.s.enabled) return a.s.enabled ? -1 : 1;
+      return a.idx - b.idx;
+    })
+    .map((x) => x.s);
+}
+
+export function sortReaderSearchResults(results: ReaderSearchBook[]): ReaderSearchBook[] {
+  return results
+    .map((r, idx) => ({ r, idx, p: readerSourcePriority(r.originName, r.sourceName, r.origin) }))
+    .sort((a, b) => (a.p !== b.p ? a.p - b.p : a.idx - b.idx))
+    .map((x) => x.r);
+}
+
 /**
  * Adapter for hectorqin/reader book-source APIs supporting BOTH:
  * - Legacy v3.x (e.g. v3.2.14-05250935): /reader3/* endpoints with accessToken / login / secureKey
@@ -191,15 +228,17 @@ export class ReaderBookSourceClient {
         : Array.isArray((json?.data as Record<string, unknown>)?.list)
           ? ((json.data as Record<string, unknown>).list as Array<Record<string, unknown>>)
           : [];
-    return rows
-      .filter((r) => r && typeof r === 'object')
-      .map((r) => ({
-        bookSourceUrl: String(r.bookSourceUrl || r.url || r.id || ''),
-        bookSourceName: String(r.bookSourceName || r.name || r.bookSourceUrl || '未命名书源'),
-        bookSourceGroup: r.bookSourceGroup ? String(r.bookSourceGroup) : undefined,
-        enabled: r.enabled !== false,
-      }))
-      .filter((r) => Boolean(r.bookSourceUrl));
+    return sortReaderSources(
+      rows
+        .filter((r) => r && typeof r === 'object')
+        .map((r) => ({
+          bookSourceUrl: String(r.bookSourceUrl || r.url || r.id || ''),
+          bookSourceName: String(r.bookSourceName || r.name || r.bookSourceUrl || '未命名书源'),
+          bookSourceGroup: r.bookSourceGroup ? String(r.bookSourceGroup) : undefined,
+          enabled: r.enabled !== false,
+        }))
+        .filter((r) => Boolean(r.bookSourceUrl))
+    );
   }
 
   async searchBooks(
@@ -254,19 +293,94 @@ export class ReaderBookSourceClient {
           ? ((json.data as Record<string, unknown>).list as Array<Record<string, unknown>>)
           : [];
 
-    return rows
-      .filter((r) => r && typeof r === 'object' && (r.bookUrl || r.url))
-      .map((r) => ({
-        name: String(r.name || r.title || '未命名书籍'),
-        author: String(r.author || ''),
-        bookUrl: String(r.bookUrl || r.url || ''),
-        origin: String(r.origin || r.bookSourceUrl || ''),
-        originName: String(r.originName || r.bookSourceName || r.origin || ''),
-        coverUrl: r.coverUrl ? String(r.coverUrl) : undefined,
-        intro: r.intro ? String(r.intro) : undefined,
-        latestChapterTitle: r.latestChapterTitle ? String(r.latestChapterTitle) : undefined,
-        kind: r.kind ? String(r.kind) : undefined,
-      }));
+    return sortReaderSearchResults(
+      rows
+        .filter((r) => r && typeof r === 'object' && (r.bookUrl || r.url))
+        .map((r) => ({
+          name: String(r.name || r.title || '未命名书籍'),
+          author: String(r.author || ''),
+          bookUrl: String(r.bookUrl || r.url || ''),
+          origin: String(r.origin || r.bookSourceUrl || ''),
+          originName: String(r.originName || r.bookSourceName || r.origin || ''),
+          coverUrl: r.coverUrl ? String(r.coverUrl) : undefined,
+          intro: r.intro ? String(r.intro) : undefined,
+          latestChapterTitle: r.latestChapterTitle ? String(r.latestChapterTitle) : undefined,
+          kind: r.kind ? String(r.kind) : undefined,
+        }))
+    );
+  }
+
+  /**
+   * Two-stage prioritized search:
+   *  1. Search local book sources first (with 本地怡心湖 ranked highest).
+   *  2. Only fall back to other book sources when local sources yield 0 hits (or forceAllSources=true).
+   */
+  async searchBooksPrioritized(
+    keyword: string,
+    opts?: {
+      bookSourceUrl?: string;
+      sources?: ReaderSourceInfo[];
+      forceAllSources?: boolean;
+      page?: number;
+      signal?: AbortSignal;
+    }
+  ): Promise<{ books: ReaderSearchBook[]; stage: 'single' | 'local' | 'all'; hasOtherSources: boolean }> {
+    const q = keyword.trim();
+    if (!q) return { books: [], stage: 'local', hasOtherSources: false };
+
+    if (opts?.bookSourceUrl) {
+      const books = await this.searchBooks(q, {
+        bookSourceUrl: opts.bookSourceUrl,
+        page: opts.page,
+        signal: opts.signal,
+      });
+      return { books, stage: 'single', hasOtherSources: false };
+    }
+
+    const allSources = sortReaderSources(
+      opts?.sources && opts.sources.length > 0
+        ? opts.sources
+        : await this.getBookSources(opts?.signal).catch(() => [])
+    );
+    const localSources = allSources.filter((s) => s.enabled && isLocalReaderSource(s));
+    const otherSources = allSources.filter((s) => s.enabled && !isLocalReaderSource(s));
+
+    if (!opts?.forceAllSources && localSources.length > 0) {
+      const seen = new Set<string>();
+      const localHits: ReaderSearchBook[] = [];
+      const batches = await Promise.all(
+        localSources.map((src) =>
+          this.searchBooks(q, {
+            bookSourceUrl: src.bookSourceUrl,
+            page: opts?.page,
+            signal: opts?.signal,
+          }).catch(() => [])
+        )
+      );
+      for (const batch of batches) {
+        for (const item of batch) {
+          const key = `${item.origin}::${item.bookUrl}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            localHits.push(item);
+          }
+        }
+      }
+      if (localHits.length > 0) {
+        return {
+          books: sortReaderSearchResults(localHits),
+          stage: 'local',
+          hasOtherSources: otherSources.length > 0,
+        };
+      }
+    }
+
+    const allHits = await this.searchBooks(q, { page: opts?.page, signal: opts?.signal });
+    return {
+      books: sortReaderSearchResults(allHits),
+      stage: 'all',
+      hasOtherSources: false,
+    };
   }
 
   async getChapterList(

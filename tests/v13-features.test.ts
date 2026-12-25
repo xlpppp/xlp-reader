@@ -631,3 +631,81 @@ describe('hectorqin/reader Book Source Client (v3.2.14 & Pro 1.2.0)', () => {
     expect(seenAuth).toBe('Bearer pro-jwt-999');
   });
 });
+
+
+import {
+  sortReaderSearchResults,
+  sortReaderSources,
+} from '../src/core/sources/reader-book-source';
+
+describe('v1.4.2 Reader book source local-first & 本地怡心湖 priority', () => {
+  it('ranks 本地怡心湖 first, other local sources second, remote sources last', () => {
+    const sorted = sortReaderSources([
+      { bookSourceUrl: 'https://remote.example', bookSourceName: '远程站点', enabled: true },
+      { bookSourceUrl: 'http://192.168.1.2/books', bookSourceName: '本地书库', enabled: true },
+      { bookSourceUrl: 'loc_book://yxh', bookSourceName: '本地怡心湖', enabled: true },
+    ]);
+    expect(sorted.map((s) => s.bookSourceName)).toEqual(['本地怡心湖', '本地书库', '远程站点']);
+
+    const sortedHits = sortReaderSearchResults([
+      { name: 'X', author: 'A', bookUrl: '3', origin: 'https://r', originName: '远程站点' },
+      { name: 'X', author: 'A', bookUrl: '2', origin: 'local://1', originName: '本地书库' },
+      { name: 'X', author: 'A', bookUrl: '1', origin: 'local://yxh', originName: '本地怡心湖' },
+    ]);
+    expect(sortedHits.map((h) => h.originName)).toEqual(['本地怡心湖', '本地书库', '远程站点']);
+  });
+
+  it('searches local sources first and falls back to other sources only when local returns empty', async () => {
+    const calls: string[] = [];
+    const mockFetch = async (url: string) => {
+      calls.push(url);
+      if (url.includes('getBookSources')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          json: async () => ({
+            data: [
+              { bookSourceUrl: 'https://remote.example', bookSourceName: '远程站点', enabled: true },
+              { bookSourceUrl: 'local://yxh', bookSourceName: '本地怡心湖', enabled: true },
+            ],
+          }),
+          text: async () => '',
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      if (url.includes('searchBook?')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          json: async () => ({ data: [] }),
+          text: async () => '',
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: {},
+        json: async () => ({
+          data: [{ name: '远程书', author: 'B', bookUrl: 'r1', origin: 'https://remote.example', originName: '远程站点' }],
+        }),
+        text: async () => '',
+        arrayBuffer: async () => new ArrayBuffer(0),
+      };
+    };
+
+    const client = new ReaderBookSourceClient({
+      baseUrl: 'https://reader.example.com',
+      version: 'v3',
+      fetcher: mockFetch as any,
+    });
+    const res = await client.searchBooksPrioritized('冷门书');
+    expect(res.stage).toBe('all');
+    expect(res.books).toHaveLength(1);
+    expect(res.books[0].originName).toBe('远程站点');
+    expect(calls.some((u) => u.includes('searchBook?'))).toBe(true);
+    expect(calls.some((u) => u.includes('searchBookMulti'))).toBe(true);
+  });
+});

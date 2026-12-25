@@ -1,6 +1,6 @@
 {
   "name": "xlp-reader",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "private": false,
   "type": "module",
   "description": "Xlp's Universal Reader Mobile App (iOS & Android) — Local-first multi-format ebook & document reader with remote file sources, cross-device sync, AI analysis and TTS",

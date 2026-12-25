@@ -26,6 +26,7 @@ import {
   batchCacheReaderChapters,
   buildTxtFromChapters,
   ReaderBookSourceClient,
+  sortReaderSearchResults,
   uploadBookToRemoteSource,
   type ReaderSearchBook,
   type ReaderSourceInfo,
@@ -64,6 +65,8 @@ export const SourcesPage: React.FC = () => {
   const [readerSourcesList, setReaderSourcesList] = useState<ReaderSourceInfo[]>([]);
   const [selectedBookSourceUrl, setSelectedBookSourceUrl] = useState('');
   const [readerResults, setReaderResults] = useState<ReaderSearchBook[]>([]);
+  const [readerSearchStage, setReaderSearchStage] = useState<null | 'single' | 'local' | 'all'>(null);
+  const [readerHasOtherSources, setReaderHasOtherSources] = useState(false);
   const [cacheCount, setCacheCount] = useState<number>(50);
   const [cacheProgress, setCacheProgress] = useState<string | null>(null);
   const [uploadTargetBook, setUploadTargetBook] = useState<{
@@ -269,16 +272,22 @@ export const SourcesPage: React.FC = () => {
     void loadDirectory('/' + segs.join('/'));
   };
 
-  const handleReaderSearch = async () => {
+  const handleReaderSearch = async (forceAllSources = false) => {
     if (!activeSource || !readerQuery.trim()) return;
     setLoading(true);
     setLoadError(null);
-    setReaderResults([]);
+    if (!forceAllSources) {
+      setReaderResults([]);
+      setReaderSearchStage(null);
+      setReaderHasOtherSources(false);
+    }
     try {
       const targetSources = readerAggregate
         ? sources.filter((s) => s.type === 'reader')
         : [activeSource];
       const allHits: ReaderSearchBook[] = [];
+      let anyLocalStage = false;
+      let anyHasOther = false;
       await Promise.all(
         targetSources.map(async (src) => {
           try {
@@ -288,10 +297,14 @@ export const SourcesPage: React.FC = () => {
               version: src.readerVersion || 'auto',
               accessToken: sec,
             });
-            const hits = await client.searchBooks(readerQuery.trim(), {
+            const res = await client.searchBooksPrioritized(readerQuery.trim(), {
               bookSourceUrl: !readerAggregate && selectedBookSourceUrl ? selectedBookSourceUrl : undefined,
+              sources: !readerAggregate && src.id === activeSource.id ? readerSourcesList : undefined,
+              forceAllSources,
             });
-            for (const h of hits) {
+            if (res.stage === 'local') anyLocalStage = true;
+            if (res.hasOtherSources) anyHasOther = true;
+            for (const h of res.books) {
               allHits.push({ ...h, sourceId: src.id, sourceName: src.name });
             }
           } catch {
@@ -299,8 +312,11 @@ export const SourcesPage: React.FC = () => {
           }
         })
       );
-      setReaderResults(allHits);
-      if (allHits.length === 0) showToast('未搜索到匹配书籍');
+      const sorted = sortReaderSearchResults(allHits);
+      setReaderResults(sorted);
+      setReaderSearchStage(anyLocalStage && !forceAllSources ? 'local' : 'all');
+      setReaderHasOtherSources(anyHasOther && !forceAllSources);
+      if (sorted.length === 0) showToast('未搜索到匹配书籍');
     } catch (err) {
       const msg = err instanceof Error ? err.message : '搜索书源失败';
       setLoadError(msg);
@@ -719,7 +735,7 @@ export const SourcesPage: React.FC = () => {
                       onChange={(e) => setSelectedBookSourceUrl(e.target.value)}
                       className="w-full px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
                     >
-                      <option value="">全部启用书源 ({readerSourcesList.length})</option>
+                      <option value="">本地书源优先 · 怡心湖置顶 ({readerSourcesList.length})</option>
                       {readerSourcesList.map((rs) => (
                         <option key={rs.bookSourceUrl} value={rs.bookSourceUrl}>
                           {rs.bookSourceName}
@@ -732,6 +748,22 @@ export const SourcesPage: React.FC = () => {
                 {cacheProgress && (
                   <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-xs font-medium text-amber-700 dark:text-amber-300">
                     {cacheProgress}
+                  </div>
+                )}
+
+                {readerSearchStage === 'local' && readerHasOtherSources && readerResults.length > 0 && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs">
+                    <span className="text-emerald-700 dark:text-emerald-300">
+                      已优先命中本地书源（本地怡心湖置顶）
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void handleReaderSearch(true)}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-medium shrink-0"
+                    >
+                      继续检索其它书源
+                    </button>
                   </div>
                 )}
 
