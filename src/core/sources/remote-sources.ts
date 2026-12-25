@@ -146,6 +146,21 @@ export interface RemoteSourceAdapter {
   ): Promise<{ conflict: boolean; etag?: string | null }>;
 }
 
+async function parseSeafileLink(res: HttpResponseLike): Promise<string> {
+  const raw = (await res.text()).trim();
+  if (!raw) throw new Error('Empty Seafile transfer link');
+  if (raw.startsWith('"') && raw.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === 'string') return parsed.trim();
+    } catch {
+      // fall through to raw URL check
+    }
+  }
+  if (/^https?:\/\//i.test(raw)) return raw;
+  throw new Error('Invalid Seafile transfer link');
+}
+
 export class SeafileSource implements RemoteSourceAdapter {
   readonly type = 'seafile' as const;
   private readonly base: URL;
@@ -236,8 +251,7 @@ export class SeafileSource implements RemoteSourceAdapter {
     const p = safePath(path);
     const linkRes = await this.api('file', p, signal);
     if (!linkRes.ok) throw new Error(`Seafile file link failed (HTTP ${linkRes.status})`);
-    const link = await linkRes.json<string>();
-    if (typeof link !== 'string') throw new Error('Invalid Seafile download link');
+    const link = await parseSeafileLink(linkRes);
     const u = httpsUrl(link, { allowLocalHttp: true });
     if (!this.origins.has(u.origin)) {
       throw new Error(`Unapproved transfer origin: ${u.origin}`);
@@ -265,8 +279,7 @@ export class SeafileSource implements RemoteSourceAdapter {
 
     const linkRes = await this.api('upload-link', dir, signal);
     if (!linkRes.ok) throw new Error(`Seafile upload-link failed (HTTP ${linkRes.status})`);
-    const link = await linkRes.json<string>();
-    if (typeof link !== 'string') throw new Error('Invalid Seafile upload link');
+    const link = await parseSeafileLink(linkRes);
     const u = httpsUrl(link, { allowLocalHttp: true });
     if (!this.origins.has(u.origin)) throw new Error(`Unapproved upload origin: ${u.origin}`);
     u.searchParams.set('ret-json', '1');

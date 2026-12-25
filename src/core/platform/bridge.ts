@@ -515,26 +515,26 @@ export async function nativeFetch(url: string, init: RequestInit = {}): Promise<
     }
   }
 
-  const contentType = (respHeaders.get('content-type') || '').toLowerCase();
-  const isTextualResponse =
-    isTextualRequest ||
-    contentType.includes('application/json') ||
-    contentType.includes('xml') ||
-    contentType.includes('text/');
-
   let rawBytes: Uint8Array;
   if (response.data instanceof Uint8Array) {
     rawBytes = response.data;
   } else if (typeof response.data === 'object' && response.data !== null) {
     rawBytes = new TextEncoder().encode(JSON.stringify(response.data));
   } else if (typeof response.data === 'string') {
-    if (isTextualResponse) {
+    if (isTextualRequest) {
       rawBytes = new TextEncoder().encode(response.data);
     } else {
-      try {
-        rawBytes = base64ToBytes(response.data);
-      } catch {
+      // responseType was 'arraybuffer': CapacitorHttp returns base64 string on iOS/Android
+      // even if the remote server sets Content-Type: application/json for .json backup files.
+      const trimmed = response.data.trimStart();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('<')) {
         rawBytes = new TextEncoder().encode(response.data);
+      } else {
+        try {
+          rawBytes = base64ToBytes(response.data);
+        } catch {
+          rawBytes = new TextEncoder().encode(response.data);
+        }
       }
     }
   } else {

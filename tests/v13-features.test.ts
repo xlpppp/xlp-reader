@@ -709,3 +709,40 @@ describe('v1.4.2 Reader book source local-first & 本地怡心湖 priority', () 
     expect(calls.some((u) => u.includes('searchBookMulti'))).toBe(true);
   });
 });
+
+
+import { SeafileSource } from '../src/core/sources/remote-sources';
+
+describe('v1.4.4 Seafile iOS CapacitorHttp unwrapped link parsing', () => {
+  it('accepts both JSON-quoted and plain unwrapped https:// Seafile download links', async () => {
+    const sf = new SeafileSource({
+      baseUrl: 'https://seaf.example.com',
+      repoId: '60993371-6de8-4ac5-ba25-1d4b75977397',
+      token: 'tok-123',
+      fetcher: (async (url: string) => {
+        if (url.includes('/api2/repos/')) {
+          // Simulate iOS CapacitorHttp returning unwrapped URL string without quotes
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            text: async () => 'https://seaf.example.com/seafhttp/files/abc/xlp-backup.json',
+            json: async () => { throw new SyntaxError('Unexpected identifier "https"'); },
+            arrayBuffer: async () => new ArrayBuffer(0),
+          };
+        }
+        const payload = new TextEncoder().encode('{"schema":1,"ok":true}');
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => '{"schema":1,"ok":true}',
+          json: (async () => ({ schema: 1, ok: true })) as any,
+          arrayBuffer: async () => payload.buffer,
+        };
+      }) as any,
+    });
+    const bytes = await sf.read('/Ebook/xlp-backup.json');
+    expect(new TextDecoder().decode(bytes)).toBe('{"schema":1,"ok":true}');
+  });
+});
