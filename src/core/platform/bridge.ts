@@ -335,7 +335,14 @@ export async function clearCacheBucket(bucket: 'audio' | 'temp' | 'books'): Prom
           return;
         }
         const key = String(cursor.key);
-        if (key.startsWith(`${bucket}/`) || (bucket === 'temp' && !key.startsWith('books/') && !key.startsWith('audio/'))) {
+        if (
+          key.startsWith(`${bucket}/`) ||
+          (bucket === 'temp' &&
+            !key.startsWith('books/') &&
+            !key.startsWith('audio/') &&
+            !key.startsWith('fonts/') &&
+            !key.startsWith('bg/'))
+        ) {
           cursor.delete();
         }
         cursor.continue();
@@ -345,6 +352,68 @@ export async function clearCacheBucket(bucket: 'audio' | 'temp' | 'books'): Prom
   } catch {
     // ignore
   }
+}
+
+export async function listBinaryFiles(
+  bucket: 'books' | 'audio' | 'temp'
+): Promise<Array<{ relPath: string; name: string; size: number }>> {
+  const results: Array<{ relPath: string; name: string; size: number }> = [];
+  if (isNative()) {
+    try {
+      const res = await Filesystem.readdir({
+        path: `xlp-reader/${bucket}`,
+        directory: Directory.Data,
+      });
+      for (const f of res.files) {
+        if (f.type === 'file') {
+          results.push({
+            relPath: `${bucket}/${f.name}`,
+            name: f.name,
+            size: f.size || 0,
+          });
+        }
+      }
+    } catch {
+      // directory may not exist
+    }
+    return results;
+  }
+
+  try {
+    const db = await openBlobDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const key = String(cursor.key);
+        if (key.startsWith(`${bucket}/`)) {
+          const val = cursor.value;
+          const size =
+            val instanceof Uint8Array
+              ? val.byteLength
+              : val instanceof ArrayBuffer
+                ? val.byteLength
+                : 0;
+          results.push({
+            relPath: key,
+            name: key.slice(bucket.length + 1),
+            size,
+          });
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    // ignore
+  }
+  return results;
 }
 
 export async function readBinaryFile(relPath: string): Promise<Uint8Array | null> {

@@ -5,6 +5,7 @@ import {
   Cloud,
   Database,
   Download,
+  EyeOff,
   FileText,
   Folder,
   Lock,
@@ -15,6 +16,7 @@ import {
   Star,
 } from 'lucide-react';
 import { useAppStore } from '../stores/app-store';
+import { isRemoteEntryHidden } from '../core/privacy/hidden-dirs';
 import {
   createRemoteAdapter,
   fetchSeafileRepos,
@@ -39,12 +41,14 @@ import type { RemoteEntry, SeafileRepoInfo } from '../core/types';
 export const SourcesPage: React.FC = () => {
   const {
     sources,
+    privacyConfig,
     getSourceSecret,
     importBookBytes,
     openDirectBook,
     setOpenBookId,
     setActiveTab,
     toggleFavoriteDir,
+    addHiddenRemoteDir,
     showToast,
   } = useAppStore();
 
@@ -217,6 +221,7 @@ export const SourcesPage: React.FC = () => {
       const sourceRef = {
         sourceId: activeSource.id,
         sourceType: activeSource.type,
+        repoId: activeSource.type === 'seafile' ? activeRepoId || activeSource.repoId : undefined,
         path: entry.path,
         version: entry.version,
       };
@@ -404,9 +409,31 @@ export const SourcesPage: React.FC = () => {
     }
   };
 
-  const filteredEntries = entries.filter((e) =>
-    filterText.trim() ? e.name.toLowerCase().includes(filterText.trim().toLowerCase()) : true
-  );
+  const effectiveRepoId =
+    activeSource?.type === 'seafile' ? activeRepoId || activeSource.repoId : undefined;
+
+  const filteredEntries = entries.filter((e) => {
+    if (
+      activeSource &&
+      (activeSource.type === 'seafile' || activeSource.type === 'webdav') &&
+      isRemoteEntryHidden(activeSource.id, effectiveRepoId, e.path, privacyConfig)
+    ) {
+      return false;
+    }
+    return filterText.trim() ? e.name.toLowerCase().includes(filterText.trim().toLowerCase()) : true;
+  });
+
+  // If user is currently inside a directory that becomes hidden, bounce back to root automatically
+  useEffect(() => {
+    if (
+      activeSource &&
+      (activeSource.type === 'seafile' || activeSource.type === 'webdav') &&
+      currentPath !== '/' &&
+      isRemoteEntryHidden(activeSource.id, effectiveRepoId, currentPath, privacyConfig)
+    ) {
+      void loadDirectory('/');
+    }
+  }, [privacyConfig.hideProtectedDirs, privacyConfig.hiddenDirs.length, currentPath, activeSource?.id]);
 
   const isFavDir = activeSource?.favoriteDirs?.includes(currentPath) || false;
 
@@ -582,7 +609,12 @@ export const SourcesPage: React.FC = () => {
 
                 {activeSource.favoriteDirs && activeSource.favoriteDirs.length > 0 && (
                   <div className="flex items-center gap-1.5 overflow-x-auto">
-                    {activeSource.favoriteDirs.map((dir) => (
+                    {activeSource.favoriteDirs
+                      .filter(
+                        (dir) =>
+                          !isRemoteEntryHidden(activeSource.id, effectiveRepoId, dir, privacyConfig)
+                      )
+                      .map((dir) => (
                       <button
                         key={dir}
                         type="button"
@@ -654,6 +686,30 @@ export const SourcesPage: React.FC = () => {
                               </div>
                             </div>
                           </button>
+                          {entry.kind === 'directory' &&
+                            (activeSource.type === 'seafile' || activeSource.type === 'webdav') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  addHiddenRemoteDir({
+                                    sourceId: activeSource.id,
+                                    sourceName: activeSource.name,
+                                    repoId: effectiveRepoId,
+                                    repoName: activeRepoName || undefined,
+                                    dirPath: entry.path,
+                                  });
+                                  showToast(
+                                    privacyConfig.hideProtectedDirs
+                                      ? `已隐藏目录「${entry.name}」（可在设置中恢复）`
+                                      : `已标记私密目录「${entry.name}」`
+                                  );
+                                }}
+                                className="p-2 rounded-xl bg-black/5 dark:bg-white/10 opacity-70 hover:opacity-100 hover:text-amber-600 shrink-0"
+                                title="快速隐藏此目录（无痕保护）"
+                              >
+                                <EyeOff className="w-4 h-4" />
+                              </button>
+                            )}
                           {entry.kind === 'file' && supported && (
                             <div className="flex items-center gap-1 shrink-0">
                               <button

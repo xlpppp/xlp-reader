@@ -72,6 +72,7 @@ export interface ReaderThemeSpec {
   nameZh: string;
   nameEn: string;
   bg: string;
+  bgPattern?: string;
   surface: string;
   text: string;
   muted: string;
@@ -98,11 +99,25 @@ export const READER_THEMES: Record<ReaderThemeId, ReaderThemeSpec> = {
     nameZh: '暖杏羊皮',
     nameEn: 'Sepia',
     bg: '#f5ecd7',
+    bgPattern: 'radial-gradient(circle at 20% 20%, rgba(180,120,40,0.06), transparent 60%), radial-gradient(circle at 80% 80%, rgba(160,100,30,0.05), transparent 55%)',
     surface: '#fbf4e4',
     text: '#3b2e1e',
     muted: '#7a6852',
     border: '#e5d7bb',
     accent: '#9a3412',
+    isDark: false,
+  },
+  xuan: {
+    id: 'xuan',
+    nameZh: '古韵宣纸',
+    nameEn: 'Xuan Paper',
+    bg: '#f3ebd8',
+    bgPattern: 'repeating-linear-gradient(0deg, rgba(139,109,68,0.025) 0px, rgba(139,109,68,0.025) 1px, transparent 1px, transparent 28px)',
+    surface: '#faf4e6',
+    text: '#2d2419',
+    muted: '#6f604b',
+    border: '#dfd3ba',
+    accent: '#8c3b20',
     isDark: false,
   },
   sage: {
@@ -115,6 +130,43 @@ export const READER_THEMES: Record<ReaderThemeId, ReaderThemeSpec> = {
     muted: '#52695a',
     border: '#cfe0d0',
     accent: '#15803d',
+    isDark: false,
+  },
+  linen: {
+    id: 'linen',
+    nameZh: '素雅亚麻',
+    nameEn: 'Linen',
+    bg: '#eeece7',
+    bgPattern: 'repeating-linear-gradient(45deg, rgba(0,0,0,0.015) 0px, rgba(0,0,0,0.015) 2px, transparent 2px, transparent 8px)',
+    surface: '#f6f5f1',
+    text: '#262523',
+    muted: '#6b6863',
+    border: '#dcd9d0',
+    accent: '#4b5563',
+    isDark: false,
+  },
+  sky: {
+    id: 'sky',
+    nameZh: '晴空淡蓝',
+    nameEn: 'Sky Mist',
+    bg: '#eaf2f8',
+    surface: '#f4f9fc',
+    text: '#1b2a38',
+    muted: '#546b80',
+    border: '#cfe0ee',
+    accent: '#0369a1',
+    isDark: false,
+  },
+  sakura: {
+    id: 'sakura',
+    nameZh: '樱粉轻语',
+    nameEn: 'Sakura',
+    bg: '#f9eff1',
+    surface: '#fdf7f8',
+    text: '#382228',
+    muted: '#7c5b64',
+    border: '#edd8dd',
+    accent: '#be185d',
     isDark: false,
   },
   slate: {
@@ -153,6 +205,30 @@ export const READER_THEMES: Record<ReaderThemeId, ReaderThemeSpec> = {
     accent: '#fbbf24',
     isDark: true,
   },
+  forest: {
+    id: 'forest',
+    nameZh: '墨玉深绿',
+    nameEn: 'Deep Forest',
+    bg: '#111c17',
+    surface: '#182720',
+    text: '#cfe0d6',
+    muted: '#7e998a',
+    border: '#24382f',
+    accent: '#34d399',
+    isDark: true,
+  },
+  sepiaDark: {
+    id: 'sepiaDark',
+    nameZh: '暗夜羊皮',
+    nameEn: 'Dark Sepia',
+    bg: '#1c1712',
+    surface: '#272019',
+    text: '#d9cbb8',
+    muted: '#94836e',
+    border: '#382e24',
+    accent: '#f59e0b',
+    isDark: true,
+  },
 };
 
 export const FONT_OPTIONS: Array<{ id: string; label: string; css: string }> = [
@@ -186,6 +262,8 @@ export const DEFAULT_TYPOGRAPHY: TypographySettings = {
   lineHeight: 1.78,
   paragraphSpacing: 14,
   marginHorizontal: 20,
+  marginTop: 14,
+  marginBottom: 14,
   landscapeMarginLeft: 56,
   landscapeMarginRight: 32,
   textIndent: false,
@@ -194,6 +272,9 @@ export const DEFAULT_TYPOGRAPHY: TypographySettings = {
   pageTransition: 'slide',
   autoTurnIntervalSec: 8,
   autoScrollSpeed: 36,
+  backgroundImageOpacity: 0.35,
+  lastLightTheme: 'paper',
+  lastDarkTheme: 'oled',
 };
 
 export const DEFAULT_MARKDOWN_TYPOGRAPHY: MarkdownTypographySettings = {

@@ -6,6 +6,7 @@ import {
   Database,
   DownloadCloud,
   Eye,
+  EyeOff,
   Filter,
   FolderOpen,
   Globe,
@@ -45,6 +46,11 @@ import {
   type RestoreSelection,
 } from '../core/sync/sync-engine';
 import { RemoteTargetPickerModal } from '../components/RemoteTargetPickerModal';
+import { ReadingStatsDashboard } from '../components/ReadingStatsDashboard';
+import {
+  offloadLocalCacheToRemote,
+  type OffloadProgress,
+} from '../core/cache/cloud-offload';
 import {
   CHINESE_VOICES,
   defaultBaseUrlForProtocol,
@@ -93,6 +99,8 @@ export const SettingsPage: React.FC = () => {
     ttsPronunciationRules,
     vocabulary,
     readingStats,
+    privacyConfig,
+    offloadedAudioMap,
     customFonts,
     setLocale,
     setAppTheme,
@@ -100,6 +108,9 @@ export const SettingsPage: React.FC = () => {
     setRecentReadingLimit,
     updateSecurityConfig,
     setLocked,
+    setHideProtectedDirs,
+    removeHiddenRemoteDir,
+    applyCloudOffloadResult,
     saveSource,
     deleteSource,
     reorderSources,
@@ -133,14 +144,18 @@ export const SettingsPage: React.FC = () => {
 
   const [section, setSection] = useState<'general' | 'sources' | 'ai' | 'rules' | 'sync'>('general');
 
-  // Target Picker modal state (shared by Sync, Backup & Cloud Font Import)
+  // Target Picker modal state (shared by Sync, Backup, Cloud Font Import & Cache Offload)
   const [pickerState, setPickerState] = useState<{
-    mode: 'sync' | 'backup' | 'font';
+    mode: 'sync' | 'backup' | 'font' | 'offload';
     source: SourceProfile;
     secret: string;
     initialRepoId?: string;
     initialDir?: string;
   } | null>(null);
+  const [offloadIncludeBooks, setOffloadIncludeBooks] = useState(true);
+  const [offloadIncludeAudio, setOffloadIncludeAudio] = useState(true);
+  const [offloadProgress, setOffloadProgress] = useState<OffloadProgress | null>(null);
+  const [showStatsDashboard, setShowStatsDashboard] = useState(false);
 
   // Content Cleaning & TTS Pronunciation rule inputs
   const [newRuleName, setNewRuleName] = useState('');
@@ -888,6 +903,72 @@ export const SettingsPage: React.FC = () => {
                   </button>
                 </div>
               )}
+
+              {/* Hidden Remote Directories Privacy Toggle */}
+              <div className="pt-3 border-t border-black/5 dark:border-white/10 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2.5 pr-3">
+                    <EyeOff className="w-5 h-5 text-amber-600 shrink-0" />
+                    <div>
+                      <div className="text-sm font-semibold">隐藏私密远程目录（无痕模式）</div>
+                      <div className="text-[11px] opacity-60">
+                        默认开启隐藏：涉及目录在文件源、书架、进度、历史与统计中均完全无痕迹；关闭后全部恢复
+                      </div>
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={privacyConfig.hideProtectedDirs}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setHideProtectedDirs(next);
+                      showToast(
+                        next
+                          ? '已开启无痕隐藏，私密目录与关联图书已隐藏'
+                          : '已关闭隐藏，私密目录与关联图书已全部恢复显示'
+                      );
+                    }}
+                    className="w-5 h-5 accent-amber-600 shrink-0"
+                  />
+                </div>
+
+                {!privacyConfig.hideProtectedDirs && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="text-[11px] opacity-65">
+                      已标记隐藏目录（{privacyConfig.hiddenDirs.length} 项 · 在「文件源」目录行点击隐藏图标可快速添加）
+                    </div>
+                    {privacyConfig.hiddenDirs.length === 0 ? (
+                      <div className="text-[11px] opacity-50 py-1">暂未标记任何隐藏目录</div>
+                    ) : (
+                      privacyConfig.hiddenDirs.map((rule) => (
+                        <div
+                          key={rule.id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-medium truncate">{rule.dirPath}</div>
+                            <div className="text-[10px] opacity-60 truncate">
+                              {rule.sourceName}
+                              {rule.repoName ? ` · ${rule.repoName}` : ''}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              removeHiddenRemoteDir(rule.id);
+                              showToast(`已移除隐藏规则：${rule.dirPath}`);
+                            }}
+                            className="p-1.5 text-rose-500 shrink-0"
+                            title="取消隐藏此目录"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* Local Cache & Cleanup */}
@@ -950,6 +1031,88 @@ export const SettingsPage: React.FC = () => {
                   清理原书缓存
                 </button>
               </div>
+
+              {/* One-Click Offload Local Cache (Books & TTS Audio) to Seafile / WebDAV */}
+              <div className="pt-3 border-t border-black/5 dark:border-white/10 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold flex items-center gap-1.5">
+                    <HardDriveUpload className="w-4 h-4 text-amber-600" />
+                    一键转移至 Seafile / WebDAV
+                  </span>
+                  <span className="text-[10px] opacity-60">
+                    已云端托管 {books.filter((b) => b.cloudOffload).length} 书 ·{' '}
+                    {Object.keys(offloadedAudioMap).length} 音频
+                  </span>
+                </div>
+                <div className="text-[11px] opacity-65">
+                  转移后释放手机存储空间，书架与进度正常显示；打开未在本地的图书或听书音频时自动从云端按需提取。
+                </div>
+                <div className="flex items-center gap-4">
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={offloadIncludeBooks}
+                      onChange={(e) => setOffloadIncludeBooks(e.target.checked)}
+                      className="accent-amber-600"
+                    />
+                    本地图书原件
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={offloadIncludeAudio}
+                      onChange={(e) => setOffloadIncludeAudio(e.target.checked)}
+                      className="accent-amber-600"
+                    />
+                    听书音频缓存
+                  </label>
+                </div>
+                {offloadProgress && (
+                  <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-1">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      <span className="truncate">{offloadProgress.currentLabel}</span>
+                      <span className="tabular-nums shrink-0">
+                        {offloadProgress.current}/{offloadProgress.total}
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full bg-amber-600 rounded-full transition-all"
+                        style={{
+                          width: `${Math.round(
+                            (offloadProgress.current / Math.max(1, offloadProgress.total)) * 100
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={Boolean(offloadProgress) || (!offloadIncludeBooks && !offloadIncludeAudio)}
+                  onClick={async () => {
+                    const remoteSources = sources.filter(
+                      (s) => s.type === 'seafile' || s.type === 'webdav'
+                    );
+                    if (!remoteSources.length) {
+                      showToast('请先在「文件源」配置 Seafile 或 WebDAV 源');
+                      return;
+                    }
+                    const first = remoteSources[0];
+                    const sec = await getSourceSecret(first.id);
+                    setPickerState({
+                      mode: 'offload',
+                      source: first,
+                      secret: sec,
+                      initialRepoId: first.repoId || '',
+                      initialDir: '/xlp-reader-cache',
+                    });
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-amber-600 text-white font-semibold disabled:opacity-50"
+                >
+                  {offloadProgress ? '正在转移至云端...' : '选择远程目录并一键转移'}
+                </button>
+              </div>
             </section>
 
             {/* Reading Stats Dashboard (B3) */}
@@ -959,7 +1122,13 @@ export const SettingsPage: React.FC = () => {
                   <BarChart3 className="w-4 h-4 text-amber-600" />
                   <h2 className="text-sm font-bold">阅读统计与每日目标</h2>
                 </div>
-                <span className="text-xs opacity-70">累计 {totalHours} 小时</span>
+                <button
+                  type="button"
+                  onClick={() => setShowStatsDashboard(true)}
+                  className="px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-600 text-[11px] font-semibold"
+                >
+                  日/周/月/年看板
+                </button>
               </div>
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-xs">
@@ -2485,7 +2654,7 @@ export const SettingsPage: React.FC = () => {
           mode={pickerState.mode === 'font' ? 'file' : 'directory'}
           fileExtensions={pickerState.mode === 'font' ? ['.ttf', '.otf', '.woff2'] : []}
           availableSources={
-            pickerState.mode === 'font'
+            pickerState.mode === 'font' || pickerState.mode === 'offload'
               ? sources.filter((s) => s.type === 'seafile' || s.type === 'webdav')
               : undefined
           }
@@ -2493,9 +2662,11 @@ export const SettingsPage: React.FC = () => {
           title={
             pickerState.mode === 'font'
               ? '从文件源提取字体（.ttf / .otf / .woff2）'
-              : pickerState.mode === 'sync'
-                ? '选择增量同步资料库与目录'
-                : '选择全量备份资料库与目录'
+              : pickerState.mode === 'offload'
+                ? '选择缓存云端转移目标目录（Seafile / WebDAV）'
+                : pickerState.mode === 'sync'
+                  ? '选择增量同步资料库与目录'
+                  : '选择全量备份资料库与目录'
           }
           source={pickerState.source}
           secret={pickerState.secret}
@@ -2514,7 +2685,41 @@ export const SettingsPage: React.FC = () => {
             showToast(`已从云端提取并导入字体「${rec.name}」`);
             setPickerState(null);
           }}
-          onConfirm={(sel) => {
+          onConfirm={async (sel) => {
+            if (pickerState.mode === 'offload') {
+              const targetSource =
+                (sel.sourceId && sources.find((s) => s.id === sel.sourceId)) ||
+                pickerState.source;
+              const targetSecret =
+                targetSource.id === pickerState.source.id
+                  ? pickerState.secret
+                  : await getSourceSecret(targetSource.id);
+              setPickerState(null);
+              try {
+                const summary = await offloadLocalCacheToRemote({
+                  source: targetSource,
+                  secret: targetSecret,
+                  repoId: sel.repoId,
+                  targetDir: sel.directory,
+                  includeBooks: offloadIncludeBooks,
+                  includeAudio: offloadIncludeAudio,
+                  books,
+                  onProgress: (p) => setOffloadProgress(p),
+                });
+                await applyCloudOffloadResult(summary.bookUpdates, summary.audioUpdates);
+                await refreshCacheStats();
+                showToast(
+                  `转移完成：${summary.booksMoved} 本书 + ${summary.audioMoved} 音频，释放 ${formatBytes(summary.freedBytes)}${
+                    summary.failed ? `（失败 ${summary.failed}）` : ''
+                  }`
+                );
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : '云端缓存转移失败');
+              } finally {
+                setOffloadProgress(null);
+              }
+              return;
+            }
             if (pickerState.mode === 'sync') {
               updateSyncConfig({
                 repoId: sel.repoId,
@@ -2534,6 +2739,11 @@ export const SettingsPage: React.FC = () => {
           }}
         />
       )}
+
+      <ReadingStatsDashboard
+        open={showStatsDashboard}
+        onClose={() => setShowStatsDashboard(false)}
+      />
     </div>
   );
 };

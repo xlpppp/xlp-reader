@@ -14,7 +14,7 @@ import { useAppStore } from '../stores/app-store';
 import { synthesizeSpeech } from '../core/ai-tts/providers';
 import { applyTtsPronunciationRules } from '../core/engines/content-cleaner';
 import { sha256Hex } from '../core/crypto';
-import { readBinaryFile, writeBinaryFile } from '../core/platform/bridge';
+import { writeBinaryFile } from '../core/platform/bridge';
 
 export const AudioPage: React.FC = () => {
   const {
@@ -36,6 +36,7 @@ export const AudioPage: React.FC = () => {
     setAudioQueue,
     setOpenBookId,
     returnToTextReading,
+    getAudioCacheBytes,
     getProviderSecret,
     showToast,
   } = useAppStore();
@@ -150,7 +151,7 @@ export const AudioPage: React.FC = () => {
         const cacheKey = await sha256Hex(
           `${ttsProvider.protocol}|${ttsProvider.model}|${ttsProvider.voice || ''}|${spokenText}`
         );
-        let bytes = await readBinaryFile(`audio/${cacheKey}.bin`);
+        let bytes = await getAudioCacheBytes(cacheKey);
 
         if (!bytes) {
           const apiKey = await getProviderSecret(ttsProvider.id);
@@ -179,7 +180,7 @@ export const AudioPage: React.FC = () => {
               const nextKey = await sha256Hex(
                 `${ttsProvider.protocol}|${ttsProvider.model}|${ttsProvider.voice || ''}|${nextSpoken}`
               );
-              const hit = await readBinaryFile(`audio/${nextKey}.bin`);
+              const hit = await getAudioCacheBytes(nextKey);
               if (hit || cancelled) return;
               const apiKey = await getProviderSecret(ttsProvider.id);
               if (!apiKey && ttsProvider.protocol !== 'openai-tts') return;

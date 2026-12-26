@@ -4,19 +4,30 @@ import {
   Bookmark,
   BookmarkPlus,
   BookMarked,
+  Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Headphones,
+  ImagePlus,
   Languages,
   List,
   MessageSquareText,
+  Moon,
   Pause,
   Play,
+  Plus,
   Search,
   Send,
+  Shield,
   Sparkles,
+  Sun,
+  Trash2,
   Type,
+  Users,
   X,
+  Zap,
 } from 'lucide-react';
 import mermaid from 'mermaid';
 import { useAppStore } from '../stores/app-store';
@@ -35,8 +46,55 @@ import { MemosSource } from '../core/sources/remote-sources';
 import { FONT_OPTIONS, READER_THEMES } from '../i18n/themes';
 import { PdfReaderView } from '../components/PdfReaderView';
 import { ComicReaderView } from '../components/ComicReaderView';
-import { hapticImpact } from '../core/platform/bridge';
+import { hapticImpact, readBinaryFile } from '../core/platform/bridge';
 import type { MarkdownStyleId, PageTransitionId, ParsedBook, ReaderThemeId } from '../core/types';
+
+const RANDOM_TRANSITION_POOL: Array<Exclude<PageTransitionId, 'random' | 'none'>> = [
+  'slide',
+  'fade',
+  'curl',
+  'flip',
+  'zoom',
+  'depth',
+];
+
+function extractCharacterNamesFromAiText(text: string): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const lines = text.split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    // Match JSON array items or numbered/bulleted lines like "1. 狄云 - ..." or "**戚芳**：..."
+    const m = line.match(
+      /^(?:[-*•·]|\d+[.)、])?\s*(?:\*\*)?([A-Za-z\u4e00-\u9fa5·]{1,12})(?:\*\*)?\s*(?:[：:\-—（(]|$)/
+    );
+    if (m && m[1]) {
+      const candidate = m[1].trim();
+      if (
+        candidate.length >= 1 &&
+        candidate.length <= 10 &&
+        !/^(主要人物|次要人物|人物列表|出场人物|角色列表|人物|角色|简介|总结|分析|说明)$/.test(candidate) &&
+        !seen.has(candidate)
+      ) {
+        seen.add(candidate);
+        names.push(candidate);
+      }
+    }
+  }
+  if (names.length === 0) {
+    // Fallback: comma/顿号 separated list
+    for (const part of text.split(/[、,，/|\n]/)) {
+      const clean = part.replace(/^[-*•·\d.)\s*]+/, '').replace(/\*\*/g, '').trim();
+      if (clean.length >= 2 && clean.length <= 8 && !/\s/.test(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        names.push(clean);
+      }
+      if (names.length >= 16) break;
+    }
+  }
+  return names.slice(0, 20);
+}
 
 export const ReaderPage: React.FC = () => {
   const {
@@ -69,6 +127,9 @@ export const ReaderPage: React.FC = () => {
     addVocabularyItem,
     removeVocabularyItem,
     recordReadingSeconds,
+    recordReadingHistory,
+    setActiveAiProvider,
+    setReaderBackgroundImage,
     updateTypography,
     updateMarkdownTypography,
     updateCleaningConfig,
@@ -97,7 +158,12 @@ export const ReaderPage: React.FC = () => {
   const [pendingLastPage, setPendingLastPage] = useState(false);
   const [pageTurnDir, setPageTurnDir] = useState<'next' | 'prev'>('next');
   const [pageTurnSeq, setPageTurnSeq] = useState(0);
+  const [randomAnim, setRandomAnim] = useState<Exclude<PageTransitionId, 'random' | 'none'>>('slide');
   const [autoPlayActive, setAutoPlayActive] = useState(false);
+  const [customBgUrl, setCustomBgUrl] = useState<string | null>(null);
+  const [extractedCharacters, setExtractedCharacters] = useState<string[]>([]);
+  const [selectedCharacter, setSelectedCharacter] = useState<string>('');
+  const bgFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [showChrome, setShowChrome] = useState(false);
   const [drawer, setDrawer] = useState<null | 'toc' | 'theme' | 'ai' | 'search'>(null);
@@ -137,11 +203,42 @@ export const ReaderPage: React.FC = () => {
     ? `"${customFontMatch.name}", serif`
     : FONT_OPTIONS.find((f) => f.id === activeTypography.fontFamily)?.css || FONT_OPTIONS[1].css;
 
+  // Load custom reader background image if configured
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    const key = activeTypography.backgroundImageKey;
+    if (!key) {
+      setCustomBgUrl(null);
+      return;
+    }
+    const cleanKey = key.split('?')[0];
+    (async () => {
+      try {
+        const bytes = await readBinaryFile(cleanKey);
+        if (!active || !bytes || !bytes.byteLength) {
+          if (active) setCustomBgUrl(null);
+          return;
+        }
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        objectUrl = URL.createObjectURL(new Blob([copy]));
+        setCustomBgUrl(objectUrl);
+      } catch {
+        if (active) setCustomBgUrl(null);
+      }
+    })();
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [activeTypography.backgroundImageKey]);
+
   // Record active reading duration every 15 seconds (B3)
   useEffect(() => {
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        recordReadingSeconds(15);
+        recordReadingSeconds(15, book?.id);
       }
     }, 15000);
     return () => clearInterval(timer);
@@ -157,8 +254,13 @@ export const ReaderPage: React.FC = () => {
     markdownTypography.fontSize + (markdownTypography.codeFontSizeOffset ?? -2)
   );
   const pageTransition: PageTransitionId = activeTypography.pageTransition || 'slide';
+  const effectivePageTransition: Exclude<PageTransitionId, 'random'> =
+    pageTransition === 'random' ? randomAnim : pageTransition;
   const autoTurnIntervalSec = activeTypography.autoTurnIntervalSec ?? 8;
   const autoScrollSpeed = activeTypography.autoScrollSpeed ?? 36;
+  const padTop = activeTypography.marginTop ?? 14;
+  const padBottom = activeTypography.marginBottom ?? 14;
+  const bgImageOpacity = activeTypography.backgroundImageOpacity ?? 0.35;
 
   const isLandscape = vpSize.w > vpSize.h && vpSize.w >= 560;
   const isDualPage =
@@ -325,16 +427,45 @@ export const ReaderPage: React.FC = () => {
 
   const saveChapterProgress = useCallback(
     (idx: number, fraction: number) => {
-      if (!book) return;
       const clampedFrac = Math.min(1, Math.max(0, fraction));
-      const overall = (idx + clampedFrac) / Math.max(1, totalChapters);
-      updateProgress(book.id, {
-        chapterIndex: idx,
-        chapterFraction: clampedFrac,
-        percent: Math.min(1, Math.max(0, overall)),
-      });
+      const overall = Math.min(1, Math.max(0, (idx + clampedFrac) / Math.max(1, totalChapters)));
+      if (book) {
+        updateProgress(book.id, {
+          chapterIndex: idx,
+          chapterFraction: clampedFrac,
+          percent: overall,
+        });
+      }
+      if (parsed) {
+        recordReadingHistory({
+          id: book ? book.id : `direct:${directBook?.fileName || activeTitle}`,
+          bookId: book?.id,
+          title: book?.title || parsed.title || activeTitle,
+          author: book?.author || parsed.author || '未知作者',
+          format: activeFormat,
+          coverDataUrl: book?.coverDataUrl || parsed.coverDataUrl,
+          progressPercent: Math.round(overall * 100),
+          chapterIndex: idx,
+          chapterTitle: parsed.chapters[idx]?.title,
+          sourceRef: book?.sourceRef || directBook?.sourceRef,
+        });
+      }
     },
-    [book?.id, totalChapters, updateProgress]
+    [
+      book?.id,
+      book?.title,
+      book?.author,
+      book?.coverDataUrl,
+      book?.sourceRef,
+      directBook?.fileName,
+      directBook?.sourceRef,
+      activeTitle,
+      activeFormat,
+      parsed,
+      totalChapters,
+      updateProgress,
+      recordReadingHistory,
+    ]
   );
 
   // Measure horizontal pagination total spreads/pages whenever chapter, typography, or orientation changes
@@ -374,6 +505,8 @@ export const ReaderPage: React.FC = () => {
     markdownTypography.paddingHorizontal,
     markdownTypography.codeWrap,
     activeTypography.marginHorizontal,
+    activeTypography.marginTop,
+    activeTypography.marginBottom,
     activeTypography.landscapeMarginLeft,
     activeTypography.landscapeMarginRight,
     activeTypography.paragraphSpacing,
@@ -492,18 +625,46 @@ export const ReaderPage: React.FC = () => {
     void hapticImpact('light');
   };
 
+  const bumpPageTransition = () => {
+    setPageTurnSeq((s) => s + 1);
+    if (pageTransition === 'random') {
+      const next =
+        RANDOM_TRANSITION_POOL[Math.floor(Math.random() * RANDOM_TRANSITION_POOL.length)];
+      setRandomAnim(next);
+    }
+  };
+
+  const toggleDarkLightTheme = () => {
+    if (theme.isDark) {
+      const target =
+        activeTypography.lastLightTheme && !READER_THEMES[activeTypography.lastLightTheme]?.isDark
+          ? activeTypography.lastLightTheme
+          : 'paper';
+      updateTypography({ theme: target, lastDarkTheme: activeTypography.theme });
+      showToast(`已切换浅色背景：${READER_THEMES[target].nameZh}`);
+    } else {
+      const target =
+        activeTypography.lastDarkTheme && READER_THEMES[activeTypography.lastDarkTheme]?.isDark
+          ? activeTypography.lastDarkTheme
+          : 'oled';
+      updateTypography({ theme: target, lastLightTheme: activeTypography.theme });
+      showToast(`已切换深色背景：${READER_THEMES[target].nameZh}`);
+    }
+    void hapticImpact('light');
+  };
+
   const turnPrevPage = () => {
     if (activeTypography.readingMode === 'paginated') {
       if (pageIdx > 0) {
         const next = pageIdx - 1;
         setPageTurnDir('prev');
-        setPageTurnSeq((s) => s + 1);
+        bumpPageTransition();
         setPageIdx(next);
         saveChapterProgress(chapterIdx, next / Math.max(1, totalChapterPages));
         void hapticImpact('light');
       } else if (chapterIdx > 0) {
         setPageTurnDir('prev');
-        setPageTurnSeq((s) => s + 1);
+        bumpPageTransition();
         goToChapter(chapterIdx - 1, true);
       } else {
         showToast('已经是第一页');
@@ -523,13 +684,13 @@ export const ReaderPage: React.FC = () => {
       if (pageIdx < totalChapterPages - 1) {
         const next = pageIdx + 1;
         setPageTurnDir('next');
-        setPageTurnSeq((s) => s + 1);
+        bumpPageTransition();
         setPageIdx(next);
         saveChapterProgress(chapterIdx, (next + 1) / Math.max(1, totalChapterPages));
         void hapticImpact('light');
       } else if (chapterIdx < totalChapters - 1) {
         setPageTurnDir('next');
-        setPageTurnSeq((s) => s + 1);
+        bumpPageTransition();
         goToChapter(chapterIdx + 1, false);
       } else {
         showToast('已读至全书末尾');
@@ -653,10 +814,16 @@ export const ReaderPage: React.FC = () => {
     showToast(`已载入《${currentChapter.title}》共 ${segments.length} 段语音`);
   };
 
-  const handleRunAi = async (customPrompt?: string) => {
-    const profile =
-      providers.find((p) => p.id === activeAiProviderId && p.purpose === 'ai') ||
-      providers.find((p) => p.purpose === 'ai');
+  const aiProviders = useMemo(() => providers.filter((p) => p.purpose === 'ai'), [providers]);
+  const activeAiProfile =
+    aiProviders.find((p) => p.id === activeAiProviderId) || aiProviders[0] || null;
+
+  const handleRunAi = async (
+    customPrompt?: string,
+    mode?: 'default' | 'chapter-summary' | 'foreshadowing' | 'book-summary' | 'characters' | 'extract-characters' | 'character-focus',
+    characterName?: string
+  ) => {
+    const profile = activeAiProfile;
     if (!profile) {
       showToast('请先在「设置 → AI 与语音」添加 AI 供应商配置');
       return;
@@ -666,17 +833,56 @@ export const ReaderPage: React.FC = () => {
       showToast('该 AI 配置尚未保存 API Key，请前往设置填写');
       return;
     }
-    const excerpt = (selectedQuote || currentChapter?.text || '').slice(0, 6000);
-    const question = (customPrompt || aiPrompt).trim() || '请总结这一章节的核心内容与要点。';
+
+    let contextBlock = '';
+    let question = (customPrompt || aiPrompt).trim() || '请总结这一章节的核心内容与要点。';
+
+    if (mode === 'book-summary' && parsed) {
+      const tocOutline = parsed.chapters
+        .slice(0, 80)
+        .map((c, i) => `${i + 1}. ${c.title}`)
+        .join('\n');
+      const currentExcerpt = (currentChapter?.text || '').slice(0, 2600);
+      const firstExcerpt = (parsed.chapters[0]?.text || '').slice(0, 1200);
+      contextBlock = `全书共 ${parsed.chapters.length} 章。\n目录结构（前 80 章）：\n${tocOutline}\n\n开篇摘录：\n${firstExcerpt}\n\n当前阅读章节（${currentChapter?.title || ''}）摘录：\n${currentExcerpt}`;
+      question =
+        '请结合全书目录结构、开篇与当前章节内容，系统总结全书的主线剧情、核心主题、结构脉络与阶段看点。';
+    } else {
+      const excerpt = (selectedQuote || currentChapter?.text || '').slice(0, 6500);
+      contextBlock = `章节：${currentChapter?.title || ''}\n\n正文摘录：\n${excerpt}`;
+      if (mode === 'chapter-summary') {
+        question = '请简明扼要地总结本章的核心剧情、关键事件与主要推进要点。';
+      } else if (mode === 'foreshadowing') {
+        question =
+          '请深度分析本章中埋下的伏笔、细节暗示、人物微表情/潜台词、悬念线索以及可能对后续剧情产生的影响，分条列出。';
+      } else if (mode === 'characters') {
+        question =
+          '请对本章出场的重点人物进行深度人物分析，包括性格特征、行为动机、心理变化、人物关系及冲突点。';
+      } else if (mode === 'extract-characters') {
+        question =
+          '请提取本章中出现的所有人物角色，每行严格按「角色名：一句话身份/在本章的作用」格式列出，只列人物列表，便于快速选择查看。';
+      } else if (mode === 'character-focus' && characterName) {
+        question = `请重点分析人物「${characterName}」在本章中的表现、性格特点、内在动机、与其他角色的关系以及可能的后续走向。`;
+      }
+    }
+
     setAiLoading(true);
     setAiReply(null);
     try {
       const res = await runAiAnalysis({
         profile,
         apiKey,
-        userPrompt: `书名：《${activeTitle}》\n章节：${currentChapter?.title || ''}\n\n正文摘录：\n${excerpt}\n\n用户问题：${question}`,
+        userPrompt: `书名：《${activeTitle}》\n${contextBlock}\n\n任务要求：${question}`,
       });
       setAiReply({ text: res.text, reasoning: res.reasoning });
+      if (mode === 'extract-characters') {
+        const names = extractCharacterNamesFromAiText(res.text);
+        setExtractedCharacters(names);
+        setSelectedCharacter('');
+        if (names.length > 0) {
+          showToast(`已提取 ${names.length} 位人物，点击姓名可快速分析`);
+        }
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'AI 分析失败');
     } finally {
@@ -717,12 +923,53 @@ export const ReaderPage: React.FC = () => {
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col overflow-hidden"
-      style={{ background: theme.bg, color: theme.text }}
+      style={{
+        backgroundColor: theme.bg,
+        backgroundImage: customBgUrl ? undefined : theme.bgPattern,
+        color: theme.text,
+      }}
     >
+      {/* Custom Background Image Layer */}
+      {customBgUrl && (
+        <>
+          <div
+            className="pointer-events-none absolute inset-0 bg-cover bg-center z-0"
+            style={{ backgroundImage: `url(${customBgUrl})` }}
+          />
+          <div
+            className="pointer-events-none absolute inset-0 z-0"
+            style={{
+              backgroundColor: theme.bg,
+              opacity: Math.max(0.1, Math.min(0.92, 1 - bgImageOpacity)),
+            }}
+          />
+        </>
+      )}
+
+      {/* Hidden input for custom background image selection */}
+      <input
+        ref={bgFileInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (!file) return;
+          if (file.size > 16 * 1024 * 1024) {
+            showToast('背景图片请控制在 16 MB 以内');
+            return;
+          }
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          await setReaderBackgroundImage(bytes);
+          showToast('已设置自定义阅读背景图片');
+        }}
+      />
+
       {/* Minimal Status Bar (always visible when chrome is hidden) */}
       {!showChrome && parsed && parsed.format !== 'pdf' && (
         <div
-          className="pt-safe px-5 pb-1 flex items-center justify-between text-[11px] shrink-0 select-none"
+          className="relative z-10 pt-safe px-5 pb-1 flex items-center justify-between text-[11px] shrink-0 select-none"
           style={{ color: theme.muted }}
         >
           <span className="truncate pr-3">{currentChapter?.title || activeTitle}</span>
@@ -870,24 +1117,32 @@ export const ReaderPage: React.FC = () => {
           <div
             ref={paginatedContentRef}
             key={
-              pageTransition === 'fade' || pageTransition === 'curl' || pageTransition === 'flip'
+              effectivePageTransition !== 'slide' && effectivePageTransition !== 'none'
                 ? `pt-${pageTurnSeq}`
                 : undefined
             }
             className={`reader-prose h-full ${
-              pageTransition === 'slide'
+              effectivePageTransition === 'slide'
                 ? 'transition-transform duration-300 ease-out'
-                : pageTransition === 'fade'
+                : effectivePageTransition === 'fade'
                   ? 'page-anim-fade'
-                  : pageTransition === 'curl'
+                  : effectivePageTransition === 'curl'
                     ? pageTurnDir === 'next'
                       ? 'page-anim-curl-next'
                       : 'page-anim-curl-prev'
-                    : pageTransition === 'flip'
+                    : effectivePageTransition === 'flip'
                       ? pageTurnDir === 'next'
                         ? 'page-anim-flip-next'
                         : 'page-anim-flip-prev'
-                      : ''
+                      : effectivePageTransition === 'zoom'
+                        ? pageTurnDir === 'next'
+                          ? 'page-anim-zoom-next'
+                          : 'page-anim-zoom-prev'
+                        : effectivePageTransition === 'depth'
+                          ? pageTurnDir === 'next'
+                            ? 'page-anim-depth-next'
+                            : 'page-anim-depth-prev'
+                          : ''
             } ${activeTypography.textIndent && !isMarkdown ? 'indent-paragraphs' : ''} ${
               isMarkdown
                 ? `md-prose md-style-${markdownTypography.style} ${
@@ -905,8 +1160,8 @@ export const ReaderPage: React.FC = () => {
                 columnFill: 'auto',
                 paddingLeft: `${padLeft}px`,
                 paddingRight: `${padRight}px`,
-                paddingTop: '12px',
-                paddingBottom: '18px',
+                paddingTop: `${padTop}px`,
+                paddingBottom: `${padBottom}px`,
                 fontFamily: fontCss,
                 fontSize: `${effectiveFontSize}px`,
                 lineHeight: effectiveLineHeight,
@@ -929,7 +1184,8 @@ export const ReaderPage: React.FC = () => {
           ref={scrollContainerRef}
           onScroll={handleScroll}
           onClick={handleViewportTap}
-          className="flex-1 overflow-y-auto pt-4 pb-16"
+          className="relative z-10 flex-1 overflow-y-auto"
+          style={{ paddingTop: `${padTop}px`, paddingBottom: `${Math.max(24, padBottom + 24)}px` }}
         >
           <article
             className={`reader-prose mx-auto ${isMarkdown ? 'max-w-3xl' : 'max-w-2xl'} ${
@@ -1084,31 +1340,118 @@ export const ReaderPage: React.FC = () => {
         </div>
       )}
 
-      {/* Bottom Floating Chrome */}
-      {showChrome && (
-        <footer
-          className="fixed inset-x-0 bottom-0 z-30 pb-safe pt-2 px-4 border-t backdrop-blur-xl"
-          style={{
-            background: theme.surface + 'f0',
-            borderColor: theme.border,
-          }}
-        >
-          {parsed?.format !== 'pdf' && totalChapters > 1 && (
-            <div className="flex items-center gap-3 mb-2">
-              <span className="text-[10px] tabular-nums opacity-65 w-9">{progressPercent}%</span>
+      {/* Right Floating Quick Actions (Shown only when center-tapped / showChrome) */}
+      {showChrome && !drawer && (
+        <div className="fixed right-3.5 bottom-44 z-30 flex flex-col items-center gap-3">
+          {parsed?.format !== 'pdf' && (
+            <button
+              type="button"
+              onClick={handleStartListen}
+              title="语音听书"
+              className="w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-xl shadow-lg border border-white/15 bg-black/55 text-white active:scale-90 transition"
+            >
+              <Headphones className="w-5 h-5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={toggleDarkLightTheme}
+            title={theme.isDark ? '切换浅色背景' : '切换深色背景'}
+            className="w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-xl shadow-lg border border-white/15 bg-black/55 text-white active:scale-90 transition"
+          >
+            {theme.isDark ? <Sun className="w-5 h-5 text-amber-300" /> : <Moon className="w-5 h-5" />}
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              if (isDirectMode) {
+                await saveDirectBookToLibrary();
+                void hapticImpact('medium');
+                showToast('已添加到本地书架');
+              } else {
+                showToast('该书已在你的书架中');
+              }
+            }}
+            title={isDirectMode ? '添加到书架' : '已在书架'}
+            className={`w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-xl shadow-lg border active:scale-90 transition ${
+              isDirectMode
+                ? 'border-amber-400/50 bg-amber-600/85 text-white'
+                : 'border-white/15 bg-black/55 text-emerald-300'
+            }`}
+          >
+            {isDirectMode ? <Plus className="w-5 h-5" /> : <Check className="w-5 h-5" />}
+          </button>
+        </div>
+      )}
+
+      {/* Translucent Floating Progress Scrubber Bar (Hidden by default, shown on center tap) */}
+      {showChrome && !drawer && parsed && parsed.format !== 'pdf' && (
+        <div className="fixed inset-x-3.5 bottom-[84px] z-30 pb-safe pointer-events-auto">
+          <div className="rounded-full px-3 py-2.5 flex items-center gap-2.5 backdrop-blur-xl shadow-xl border border-white/15 bg-black/55 text-white">
+            <button
+              type="button"
+              disabled={chapterIdx <= 0}
+              onClick={() => goToChapter(chapterIdx - 1)}
+              className="p-1 rounded-full disabled:opacity-30 active:scale-90 transition"
+              aria-label="上一章"
+            >
+              <ChevronLeft className="w-5 h-5" />
+            </button>
+            <div className="flex-1 flex flex-col gap-0.5 min-w-0">
               <input
                 type="range"
                 min={0}
-                max={totalChapters - 1}
-                value={chapterIdx}
-                onChange={(e) => goToChapter(Number(e.target.value))}
-                className="flex-1 accent-amber-600"
+                max={totalChapters > 1 ? totalChapters - 1 : Math.max(1, totalChapterPages - 1)}
+                value={totalChapters > 1 ? chapterIdx : pageIdx}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (totalChapters > 1) {
+                    goToChapter(v);
+                  } else if (activeTypography.readingMode === 'paginated') {
+                    setPageIdx(v);
+                    saveChapterProgress(0, (v + 1) / Math.max(1, totalChapterPages));
+                  } else {
+                    const scroller = scrollContainerRef.current;
+                    if (scroller) {
+                      const maxS = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
+                      scroller.scrollTop = (v / Math.max(1, totalChapterPages - 1)) * maxS;
+                    }
+                  }
+                }}
+                className="w-full h-2 accent-sky-400 cursor-pointer"
               />
-              <span className="text-[10px] tabular-nums opacity-65">
-                {chapterIdx + 1}/{totalChapters}
-              </span>
+              <div className="flex items-center justify-between text-[10px] text-white/75 px-0.5 tabular-nums">
+                <span className="truncate max-w-[68%]">{currentChapter?.title || activeTitle}</span>
+                <span>
+                  {progressPercent}% ·{' '}
+                  {totalChapters > 1
+                    ? `${chapterIdx + 1}/${totalChapters}章`
+                    : `${pageIdx + 1}/${totalChapterPages}页`}
+                </span>
+              </div>
             </div>
-          )}
+            <button
+              type="button"
+              disabled={chapterIdx >= totalChapters - 1}
+              onClick={() => goToChapter(chapterIdx + 1)}
+              className="p-1 rounded-full disabled:opacity-30 active:scale-90 transition"
+              aria-label="下一章"
+            >
+              <ChevronRight className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Floating Chrome */}
+      {showChrome && (
+        <footer
+          className="fixed inset-x-3.5 bottom-2 z-30 pb-safe rounded-3xl px-2 py-1.5 border backdrop-blur-xl shadow-xl"
+          style={{
+            background: theme.surface + 'e6',
+            borderColor: theme.border,
+          }}
+        >
           <div className="grid grid-cols-5 gap-1 text-center">
             <button
               type="button"
@@ -1421,14 +1764,17 @@ export const ReaderPage: React.FC = () => {
           {/* Page Turn Transition Animations (paginated mode) */}
           {activeTypography.readingMode === 'paginated' && (
             <div className="space-y-1.5 text-xs">
-              <div className="text-[11px] opacity-65">翻页切换动画</div>
-              <div className="grid grid-cols-5 gap-1.5">
+              <div className="text-[11px] opacity-65">翻页切换动画（支持多种效果随机切换）</div>
+              <div className="grid grid-cols-4 gap-1.5">
                 {(
                   [
                     ['slide', '滑动'],
                     ['fade', '淡入'],
                     ['curl', '覆盖'],
                     ['flip', '3D翻折'],
+                    ['zoom', '缩放'],
+                    ['depth', '景深'],
+                    ['random', '随机切换'],
                     ['none', '无动画'],
                   ] as Array<[PageTransitionId, string]>
                 ).map(([id, label]) => (
@@ -1607,28 +1953,100 @@ export const ReaderPage: React.FC = () => {
             </div>
           )}
 
-          {/* 6 Theme Swatches */}
-          <div className="grid grid-cols-6 gap-2">
-            {(Object.keys(READER_THEMES) as ReaderThemeId[]).map((id) => {
-              const spec = READER_THEMES[id];
-              const active = activeTypography.theme === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => updateTypography({ theme: id })}
-                  className={`flex flex-col items-center gap-1 p-1.5 rounded-2xl border transition ${
-                    active ? 'border-amber-500 ring-2 ring-amber-500/30' : 'border-transparent'
-                  }`}
-                >
-                  <span
-                    className="w-8 h-8 rounded-full border shadow-inner"
-                    style={{ background: spec.bg, borderColor: spec.border }}
+          {/* 12 Reader Themes & Book Backgrounds + Custom Image Background */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-[11px] opacity-75">
+              <span>阅读风格与图书背景（12套）</span>
+              <button
+                type="button"
+                onClick={toggleDarkLightTheme}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium"
+                style={{ borderColor: theme.border }}
+              >
+                {theme.isDark ? <Sun className="w-3 h-3 text-amber-400" /> : <Moon className="w-3 h-3" />}
+                {theme.isDark ? '切浅色' : '切深色'}
+              </button>
+            </div>
+            <div className="grid grid-cols-4 gap-2">
+              {(Object.keys(READER_THEMES) as ReaderThemeId[]).map((id) => {
+                const spec = READER_THEMES[id];
+                const active = activeTypography.theme === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() =>
+                      updateTypography({
+                        theme: id,
+                        ...(spec.isDark ? { lastDarkTheme: id } : { lastLightTheme: id }),
+                      })
+                    }
+                    className={`flex flex-col items-center gap-1 p-1.5 rounded-2xl border transition ${
+                      active ? 'border-amber-500 ring-2 ring-amber-500/30' : 'border-transparent'
+                    }`}
+                  >
+                    <span
+                      className="w-8 h-8 rounded-full border shadow-inner"
+                      style={{
+                        backgroundColor: spec.bg,
+                        backgroundImage: spec.bgPattern,
+                        borderColor: spec.border,
+                      }}
+                    />
+                    <span className="text-[10px] truncate w-full text-center">{spec.nameZh}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Custom Background Image Picker */}
+            <div className="p-3 rounded-2xl bg-black/5 dark:bg-white/5 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-medium">自定义图片背景</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => bgFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-amber-600 text-white text-[11px] font-medium"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5" />
+                    选择图片
+                  </button>
+                  {activeTypography.backgroundImageKey && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await setReaderBackgroundImage(null);
+                        showToast('已清除自定义背景图片');
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-xl border text-[11px] text-rose-500"
+                      style={{ borderColor: theme.border }}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      清除
+                    </button>
+                  )}
+                </div>
+              </div>
+              {activeTypography.backgroundImageKey && (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[11px] opacity-75">
+                    背景显露度 ({Math.round(bgImageOpacity * 100)}%)
+                  </span>
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={0.85}
+                    step={0.05}
+                    value={bgImageOpacity}
+                    onChange={(e) =>
+                      updateTypography({ backgroundImageOpacity: Number(e.target.value) })
+                    }
+                    className="w-36 accent-amber-600"
                   />
-                  <span className="text-[10px] truncate w-full text-center">{spec.nameZh}</span>
-                </button>
-              );
-            })}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Size / Line Height / Margin */}
@@ -1668,6 +2086,32 @@ export const ReaderPage: React.FC = () => {
                 step={0.05}
                 value={activeTypography.lineHeight}
                 onChange={(e) => updateTypography({ lineHeight: Number(e.target.value) })}
+                className="w-40 accent-amber-600"
+              />
+            </div>
+
+            <div className="flex items-center justify-between">
+              <span>顶部边距 ({padTop}px)</span>
+              <input
+                type="range"
+                min={0}
+                max={96}
+                step={2}
+                value={padTop}
+                onChange={(e) => updateTypography({ marginTop: Number(e.target.value) })}
+                className="w-40 accent-amber-600"
+              />
+            </div>
+
+            <div className="flex items-center justify-between">
+              <span>底部边距 ({padBottom}px)</span>
+              <input
+                type="range"
+                min={0}
+                max={96}
+                step={2}
+                value={padBottom}
+                onChange={(e) => updateTypography({ marginBottom: Number(e.target.value) })}
                 className="w-40 accent-amber-600"
               />
             </div>
@@ -1932,53 +2376,161 @@ export const ReaderPage: React.FC = () => {
       {/* AI Assistant Drawer */}
       {drawer === 'ai' && (
         <div
-          className="fixed inset-x-0 bottom-0 z-40 max-h-[75vh] rounded-t-3xl border-t shadow-2xl flex flex-col pb-safe"
+          className="fixed inset-x-0 bottom-0 z-40 max-h-[82vh] rounded-t-3xl border-t shadow-2xl flex flex-col pb-safe"
           style={{ background: theme.surface, borderColor: theme.border }}
         >
-          <div className="flex items-center justify-between px-5 py-3.5 border-b" style={{ borderColor: theme.border }}>
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-amber-500" />
-              <span className="text-sm font-bold">AI 阅读助手</span>
-            </div>
-            <button type="button" onClick={() => setDrawer(null)} className="p-1 opacity-70">
-              <X className="w-4 h-4" />
+          <div className="flex items-center justify-between px-4 py-3 border-b" style={{ borderColor: theme.border }}>
+            <button type="button" onClick={() => setDrawer(null)} className="p-1.5 opacity-75">
+              <X className="w-5 h-5" />
             </button>
+            <div className="flex items-center gap-1.5">
+              {aiProviders.length > 0 ? (
+                <select
+                  value={activeAiProfile?.id || ''}
+                  onChange={(e) => setActiveAiProvider(e.target.value)}
+                  className="bg-transparent text-xs font-semibold outline-none text-center max-w-[180px] truncate"
+                >
+                  {aiProviders.map((p) => (
+                    <option key={p.id} value={p.id} className="text-black">
+                      {p.name} ({p.model})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="text-xs font-semibold opacity-70">未配置模型</span>
+              )}
+            </div>
+            <div className="w-8" />
           </div>
-          <div className="p-4 space-y-3 overflow-y-auto flex-1">
-            <div className="flex flex-wrap gap-2">
+
+          <div className="p-4 space-y-4 overflow-y-auto flex-1">
+            {!aiReply && !aiLoading && (
+              <div className="flex flex-col items-center text-center pt-1 space-y-2.5">
+                <div className="w-14 h-14 rounded-full bg-amber-500/15 flex items-center justify-center">
+                  <Sparkles className="w-7 h-7 text-amber-500" />
+                </div>
+                <div className="text-sm font-bold">AI 阅读助手</div>
+                <div
+                  className="w-full text-left rounded-2xl p-3 border text-[11px] leading-relaxed opacity-85"
+                  style={{
+                    borderColor: 'rgba(56,189,248,0.35)',
+                    background: 'rgba(56,189,248,0.08)',
+                  }}
+                >
+                  <div className="flex items-center gap-1.5 font-semibold text-sky-500 mb-1">
+                    <Shield className="w-3.5 h-3.5" />
+                    服务说明
+                  </div>
+                  本应用不提供人工智能合成生成服务。AI 能力由您在「设置 → AI 与语音」中自行配置的第三方大模型接口提供；生成内容仅供个人阅读参考。
+                </div>
+              </div>
+            )}
+
+            {/* 5 Core Quick AI Action Buttons */}
+            <div className="flex flex-wrap justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleRunAi(undefined, 'chapter-summary')}
+                disabled={aiLoading}
+                className="px-3.5 py-2 rounded-full text-xs font-medium border flex items-center gap-1.5 active:scale-95 transition disabled:opacity-50"
+                style={{ borderColor: theme.border }}
+              >
+                <Zap className="w-3.5 h-3.5 text-sky-400" />
+                总结本章
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRunAi(undefined, 'foreshadowing')}
+                disabled={aiLoading}
+                className="px-3.5 py-2 rounded-full text-xs font-medium border flex items-center gap-1.5 active:scale-95 transition disabled:opacity-50"
+                style={{ borderColor: theme.border }}
+              >
+                <Zap className="w-3.5 h-3.5 text-sky-400" />
+                分析本章伏笔
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRunAi(undefined, 'book-summary')}
+                disabled={aiLoading}
+                className="px-3.5 py-2 rounded-full text-xs font-medium border flex items-center gap-1.5 active:scale-95 transition disabled:opacity-50"
+                style={{ borderColor: theme.border }}
+              >
+                <Zap className="w-3.5 h-3.5 text-sky-400" />
+                总结全书
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRunAi(undefined, 'characters')}
+                disabled={aiLoading}
+                className="px-3.5 py-2 rounded-full text-xs font-medium border flex items-center gap-1.5 active:scale-95 transition disabled:opacity-50"
+                style={{ borderColor: theme.border }}
+              >
+                <Zap className="w-3.5 h-3.5 text-sky-400" />
+                人物分析
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRunAi(undefined, 'extract-characters')}
+                disabled={aiLoading}
+                className="px-3.5 py-2 rounded-full text-xs font-medium border flex items-center gap-1.5 active:scale-95 transition disabled:opacity-50"
+                style={{ borderColor: theme.border }}
+              >
+                <Users className="w-3.5 h-3.5 text-amber-500" />
+                提取角色
+              </button>
+            </div>
+
+            {/* Quick Character Selector Chips after Extraction */}
+            {extractedCharacters.length > 0 && (
+              <div className="rounded-2xl p-3 bg-black/5 dark:bg-white/5 space-y-2">
+                <div className="text-[11px] font-semibold opacity-75 flex items-center gap-1.5">
+                  <Users className="w-3.5 h-3.5 text-amber-500" />
+                  已提取人物（点击快速分析该角色）
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {extractedCharacters.map((name) => (
+                    <button
+                      key={name}
+                      type="button"
+                      disabled={aiLoading}
+                      onClick={() => {
+                        setSelectedCharacter(name);
+                        void handleRunAi(undefined, 'character-focus', name);
+                      }}
+                      className={`px-3 py-1 rounded-full text-xs font-medium border transition ${
+                        selectedCharacter === name
+                          ? 'bg-amber-600 text-white border-amber-600'
+                          : 'bg-black/5 dark:bg-white/10'
+                      }`}
+                      style={{ borderColor: selectedCharacter === name ? undefined : theme.border }}
+                    >
+                      {name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Translation & Vocabulary Utilities */}
+            <div className="flex flex-wrap justify-center gap-2">
               <button
                 type="button"
                 onClick={() => void handleTranslateAi('zh')}
                 disabled={aiLoading}
-                className="px-3 py-1.5 rounded-full text-xs bg-emerald-500/15 text-emerald-600 font-semibold flex items-center gap-1"
+                className="px-3 py-1 rounded-full text-[11px] bg-emerald-500/15 text-emerald-600 font-semibold flex items-center gap-1"
               >
-                <Languages className="w-3.5 h-3.5" />
+                <Languages className="w-3 h-3" />
                 译为中文
               </button>
               <button
                 type="button"
                 onClick={() => void handleTranslateAi('en')}
                 disabled={aiLoading}
-                className="px-3 py-1.5 rounded-full text-xs bg-indigo-500/15 text-indigo-600 font-semibold flex items-center gap-1"
+                className="px-3 py-1 rounded-full text-[11px] bg-indigo-500/15 text-indigo-600 font-semibold flex items-center gap-1"
               >
-                <Languages className="w-3.5 h-3.5" />
+                <Languages className="w-3 h-3" />
                 译为英文
               </button>
-              {(selectedQuote
-                ? ['通俗解释这段话的含义', '分析这句话在上下文中的作用']
-                : ['总结本章核心要点', '提炼关键人物与概念', '用通俗语言解释难点']
-              ).map((q) => (
-                <button
-                  key={q}
-                  type="button"
-                  onClick={() => void handleRunAi(q)}
-                  disabled={aiLoading}
-                  className="px-3 py-1.5 rounded-full text-xs border"
-                  style={{ borderColor: theme.border }}
-                >
-                  {q}
-                </button>
-              ))}
               {selectedQuote && (
                 <button
                   type="button"
@@ -1991,34 +2543,22 @@ export const ReaderPage: React.FC = () => {
                     });
                     showToast('已加入生词本');
                   }}
-                  className="px-3 py-1.5 rounded-full text-xs bg-amber-500/15 text-amber-600 font-semibold flex items-center gap-1"
+                  className="px-3 py-1 rounded-full text-[11px] bg-amber-500/15 text-amber-600 font-semibold flex items-center gap-1"
                 >
-                  <BookMarked className="w-3.5 h-3.5" />
+                  <BookMarked className="w-3 h-3" />
                   存入生词本
                 </button>
               )}
             </div>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={aiPrompt}
-                onChange={(e) => setAiPrompt(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void handleRunAi()}
-                placeholder="输入问题（发送当前章摘录至已选 AI）..."
-                className="flex-1 px-3.5 py-2 rounded-xl border bg-transparent text-xs outline-none"
-                style={{ borderColor: theme.border }}
-              />
-              <button
-                type="button"
-                disabled={aiLoading}
-                onClick={() => void handleRunAi()}
-                className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold disabled:opacity-50"
-              >
-                {aiLoading ? '思考中...' : '发送'}
-              </button>
-            </div>
+
+            {aiLoading && (
+              <div className="text-center py-6 text-xs opacity-70 animate-pulse">
+                正在调用第三方模型分析中，请稍候...
+              </div>
+            )}
+
             {aiReply && (
-              <div className="space-y-2.5 pt-2">
+              <div className="space-y-2.5 pt-1">
                 {aiReply.reasoning && (
                   <details className="rounded-xl p-3 bg-black/5 dark:bg-white/5 text-xs">
                     <summary className="cursor-pointer font-medium opacity-75">查看思维链</summary>
@@ -2043,6 +2583,27 @@ export const ReaderPage: React.FC = () => {
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Bottom Free-form Question Bar */}
+          <div className="px-4 py-3 border-t flex items-center gap-2" style={{ borderColor: theme.border }}>
+            <input
+              type="text"
+              value={aiPrompt}
+              onChange={(e) => setAiPrompt(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && void handleRunAi()}
+              placeholder={selectedCharacter ? `追问关于「${selectedCharacter}」...` : '问点什么...'}
+              className="flex-1 px-4 py-2.5 rounded-full bg-black/5 dark:bg-white/10 text-xs outline-none"
+            />
+            <button
+              type="button"
+              disabled={aiLoading}
+              onClick={() => void handleRunAi()}
+              className="w-10 h-10 rounded-full bg-amber-500 text-white flex items-center justify-center shrink-0 disabled:opacity-50 active:scale-95 transition"
+              aria-label="发送"
+            >
+              <Send className="w-4 h-4" />
+            </button>
           </div>
         </div>
       )}

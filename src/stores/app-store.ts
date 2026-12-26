@@ -21,6 +21,12 @@ import {
   mergeRestoredSnapshot,
   type RestoreSelection,
 } from '../core/sync/sync-engine';
+import { fetchOffloadedBinary } from '../core/cache/cloud-offload';
+import {
+  DEFAULT_PRIVACY_CONFIG,
+  normalizeRemotePath,
+} from '../core/privacy/hidden-dirs';
+import { createRemoteAdapter } from '../core/sources/remote-sources';
 import { DEFAULT_MARKDOWN_TYPOGRAPHY, DEFAULT_PRESETS, DEFAULT_TYPOGRAPHY } from '../i18n/themes';
 import type {
   AnnotationRecord,
@@ -32,14 +38,18 @@ import type {
   BookRecord,
   BookSourceRef,
   CleaningRule,
+  CloudOffloadRef,
   ContentCleaningConfig,
   CustomFontRecord,
   DirectBookSession,
+  HiddenRemoteDirRule,
   LibrarySortField,
   LibrarySortOrder,
   Locale,
   MarkdownTypographySettings,
+  PrivacyConfig,
   ProviderProfile,
+  ReadingHistoryItem,
   ReadingProgress,
   ReadingStatsState,
   RuleSubscription,
@@ -81,6 +91,9 @@ interface PersistedData {
   ttsPronunciationRules: TtsPronunciationRule[];
   vocabulary: VocabularyItem[];
   readingStats: ReadingStatsState;
+  readingHistory: ReadingHistoryItem[];
+  privacyConfig: PrivacyConfig;
+  offloadedAudioMap: Record<string, CloudOffloadRef>;
   customFonts: CustomFontRecord[];
 }
 
@@ -222,11 +235,23 @@ export interface AppStoreState extends PersistedData {
   saveTtsPronunciationRule(rule: Omit<TtsPronunciationRule, 'id'> & { id?: string }): void;
   deleteTtsPronunciationRule(id: string): void;
 
-  // Vocabulary, Reading Stats & Custom Fonts
+  // Vocabulary, Reading Stats, History, Privacy, Offload & Custom Fonts
   addVocabularyItem(item: Omit<VocabularyItem, 'id' | 'createdAt'>): void;
   removeVocabularyItem(id: string): void;
-  recordReadingSeconds(seconds: number): void;
+  recordReadingSeconds(seconds: number, bookId?: string): void;
   setDailyGoalMinutes(minutes: number): void;
+  recordReadingHistory(item: Omit<ReadingHistoryItem, 'lastReadAt'>): void;
+  removeReadingHistoryItem(id: string): void;
+  clearReadingHistory(): void;
+  setHideProtectedDirs(hide: boolean): void;
+  addHiddenRemoteDir(rule: Omit<HiddenRemoteDirRule, 'id' | 'addedAt'>): void;
+  removeHiddenRemoteDir(id: string): void;
+  getAudioCacheBytes(cacheKey: string): Promise<Uint8Array | null>;
+  applyCloudOffloadResult(
+    bookUpdates: Record<string, CloudOffloadRef>,
+    audioUpdates: Record<string, CloudOffloadRef>
+  ): Promise<void>;
+  setReaderBackgroundImage(bytes: Uint8Array | null): Promise<void>;
   addCustomFont(fileName: string, bytes: Uint8Array): Promise<CustomFontRecord>;
   deleteCustomFont(id: string): Promise<void>;
 
@@ -318,6 +343,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   ttsPronunciationRules: [],
   vocabulary: [],
   readingStats: { ...DEFAULT_READING_STATS },
+  readingHistory: [],
+  privacyConfig: { ...DEFAULT_PRIVACY_CONFIG },
+  offloadedAudioMap: {},
   customFonts: [],
 
   activeTab: 'library',
@@ -388,6 +416,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           readingStats: parsed.readingStats
             ? { ...DEFAULT_READING_STATS, ...parsed.readingStats }
             : { ...DEFAULT_READING_STATS },
+          readingHistory: Array.isArray(parsed.readingHistory) ? parsed.readingHistory : [],
+          privacyConfig: parsed.privacyConfig
+            ? {
+                hideProtectedDirs:
+                  typeof parsed.privacyConfig.hideProtectedDirs === 'boolean'
+                    ? parsed.privacyConfig.hideProtectedDirs
+                    : true,
+                hiddenDirs: Array.isArray(parsed.privacyConfig.hiddenDirs)
+                  ? parsed.privacyConfig.hiddenDirs
+                  : [],
+              }
+            : { ...DEFAULT_PRIVACY_CONFIG },
+          offloadedAudioMap:
+            parsed.offloadedAudioMap && typeof parsed.offloadedAudioMap === 'object'
+              ? parsed.offloadedAudioMap
+              : {},
           customFonts: Array.isArray(parsed.customFonts) ? parsed.customFonts : [],
           hydrated: true,
         });
@@ -433,6 +477,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       ttsPronunciationRules: s.ttsPronunciationRules,
       vocabulary: s.vocabulary,
       readingStats: s.readingStats,
+      readingHistory: s.readingHistory,
+      privacyConfig: s.privacyConfig,
+      offloadedAudioMap: s.offloadedAudioMap,
       customFonts: s.customFonts,
     };
     await writeKv(STATE_KEY, JSON.stringify(payload));
@@ -643,7 +690,53 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   async getBookBytes(bookId) {
-    return readBinaryFile(`books/${bookId}.bin`);
+    const local = await readBinaryFile(`books/${bookId}.bin`);
+    if (local && local.byteLength > 0) return local;
+
+    // Fallback: fetch from cloudOffload or original Seafile/WebDAV sourceRef
+    const state = get();
+    const book = state.books.find((b) => b.id === bookId);
+    if (!book) return null;
+
+    if (book.cloudOffload) {
+      const src = state.sources.find((s) => s.id === book.cloudOffload!.sourceId);
+      if (src) {
+        try {
+          const secret = await state.getSourceSecret(src.id);
+          const bytes = await fetchOffloadedBinary({
+            ref: book.cloudOffload,
+            source: src,
+            secret,
+            localRelPath: `books/${bookId}.bin`,
+          });
+          state.showToast('已从云端缓存提取原书');
+          return bytes;
+        } catch {
+          // continue to sourceRef fallback
+        }
+      }
+    }
+
+    if (
+      book.sourceRef &&
+      (book.sourceRef.sourceType === 'seafile' || book.sourceRef.sourceType === 'webdav')
+    ) {
+      const src = state.sources.find((s) => s.id === book.sourceRef!.sourceId);
+      if (src) {
+        try {
+          const secret = await state.getSourceSecret(src.id);
+          const adapter = createRemoteAdapter(src, secret, undefined, book.sourceRef.repoId);
+          const bytes = await adapter.read(book.sourceRef.path);
+          await writeBinaryFile(`books/${bookId}.bin`, bytes);
+          state.showToast('已从远程文件源重新提取原书');
+          return bytes;
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    return null;
   },
 
   async deleteBook(bookId) {
@@ -1308,18 +1401,37 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     void get().persist();
   },
 
-  recordReadingSeconds(seconds) {
+  recordReadingSeconds(seconds, bookId) {
     if (!Number.isFinite(seconds) || seconds <= 0) return;
     const today = new Date().toISOString().slice(0, 10);
+    const delta = Math.round(seconds);
     set((s) => {
-      const cur = s.readingStats.daily[today] || { date: today, seconds: 0, sessions: 1 };
+      const cur = s.readingStats.daily[today] || {
+        date: today,
+        seconds: 0,
+        sessions: 1,
+        bookIds: [],
+        bookSeconds: {},
+      };
+      const nextBookIds = bookId
+        ? Array.from(new Set([...(cur.bookIds || []), bookId]))
+        : cur.bookIds || [];
+      const nextBookSeconds = { ...(cur.bookSeconds || {}) };
+      if (bookId) {
+        nextBookSeconds[bookId] = (nextBookSeconds[bookId] || 0) + delta;
+      }
       return {
         readingStats: {
           ...s.readingStats,
-          totalSeconds: s.readingStats.totalSeconds + Math.round(seconds),
+          totalSeconds: s.readingStats.totalSeconds + delta,
           daily: {
             ...s.readingStats.daily,
-            [today]: { ...cur, seconds: cur.seconds + Math.round(seconds) },
+            [today]: {
+              ...cur,
+              seconds: cur.seconds + delta,
+              bookIds: nextBookIds,
+              bookSeconds: nextBookSeconds,
+            },
           },
         },
       };
@@ -1335,6 +1447,137 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       },
     }));
     void get().persist();
+  },
+
+  recordReadingHistory(item) {
+    const now = new Date().toISOString();
+    set((s) => {
+      const filtered = s.readingHistory.filter((h) => h.id !== item.id);
+      const next: ReadingHistoryItem = {
+        ...item,
+        lastReadAt: now,
+      };
+      return {
+        readingHistory: [next, ...filtered].slice(0, 200),
+      };
+    });
+    void get().persist();
+  },
+
+  removeReadingHistoryItem(id) {
+    set((s) => ({
+      readingHistory: s.readingHistory.filter((h) => h.id !== id),
+    }));
+    void get().persist();
+  },
+
+  clearReadingHistory() {
+    set({ readingHistory: [] });
+    void get().persist();
+  },
+
+  setHideProtectedDirs(hide) {
+    set((s) => ({
+      privacyConfig: {
+        ...s.privacyConfig,
+        hideProtectedDirs: hide,
+      },
+    }));
+    void get().persist();
+  },
+
+  addHiddenRemoteDir(rule) {
+    const normPath = normalizeRemotePath(rule.dirPath);
+    set((s) => {
+      const exists = s.privacyConfig.hiddenDirs.some(
+        (r) =>
+          r.sourceId === rule.sourceId &&
+          (r.repoId || '') === (rule.repoId || '') &&
+          normalizeRemotePath(r.dirPath) === normPath
+      );
+      if (exists) return s;
+      const entry: HiddenRemoteDirRule = {
+        ...rule,
+        dirPath: normPath,
+        id: createId('hdir'),
+        addedAt: new Date().toISOString(),
+      };
+      return {
+        privacyConfig: {
+          ...s.privacyConfig,
+          hiddenDirs: [entry, ...s.privacyConfig.hiddenDirs],
+        },
+      };
+    });
+    void get().persist();
+  },
+
+  removeHiddenRemoteDir(id) {
+    set((s) => ({
+      privacyConfig: {
+        ...s.privacyConfig,
+        hiddenDirs: s.privacyConfig.hiddenDirs.filter((r) => r.id !== id),
+      },
+    }));
+    void get().persist();
+  },
+
+  async getAudioCacheBytes(cacheKey) {
+    const local = await readBinaryFile(`audio/${cacheKey}.bin`);
+    if (local && local.byteLength > 0) return local;
+
+    const state = get();
+    const ref = state.offloadedAudioMap[cacheKey];
+    if (!ref) return null;
+    const src = state.sources.find((s) => s.id === ref.sourceId);
+    if (!src) return null;
+    try {
+      const secret = await state.getSourceSecret(src.id);
+      return await fetchOffloadedBinary({
+        ref,
+        source: src,
+        secret,
+        localRelPath: `audio/${cacheKey}.bin`,
+      });
+    } catch {
+      return null;
+    }
+  },
+
+  async applyCloudOffloadResult(bookUpdates, audioUpdates) {
+    set((s) => ({
+      books: s.books.map((b) =>
+        bookUpdates[b.id] ? { ...b, cloudOffload: bookUpdates[b.id] } : b
+      ),
+      offloadedAudioMap: {
+        ...s.offloadedAudioMap,
+        ...audioUpdates,
+      },
+    }));
+    await get().persist();
+  },
+
+  async setReaderBackgroundImage(bytes) {
+    const key = 'bg/reader-bg.bin';
+    if (!bytes) {
+      await deleteBinaryFile(key);
+      set((s) => ({
+        typography: {
+          ...s.typography,
+          backgroundImageKey: undefined,
+        },
+      }));
+      await get().persist();
+      return;
+    }
+    await writeBinaryFile(key, bytes);
+    set((s) => ({
+      typography: {
+        ...s.typography,
+        backgroundImageKey: `${key}?v=${Date.now()}`,
+      },
+    }));
+    await get().persist();
   },
 
   async addCustomFont(fileName, bytes) {

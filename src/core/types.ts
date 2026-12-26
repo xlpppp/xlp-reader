@@ -15,14 +15,28 @@ export type AppSkinId =
 export type ReaderThemeId =
   | 'paper'
   | 'warm'
+  | 'xuan'
   | 'sage'
+  | 'linen'
+  | 'sky'
+  | 'sakura'
   | 'slate'
   | 'midnight'
-  | 'oled';
+  | 'oled'
+  | 'forest'
+  | 'sepiaDark';
 
 export type ReadingMode = 'paginated' | 'scroll';
 
-export type PageTransitionId = 'slide' | 'fade' | 'curl' | 'flip' | 'none';
+export type PageTransitionId =
+  | 'slide'
+  | 'fade'
+  | 'curl'
+  | 'flip'
+  | 'zoom'
+  | 'depth'
+  | 'random'
+  | 'none';
 
 export type MarkdownStyleId = 'github' | 'academic' | 'editorial' | 'notion' | 'minimal';
 
@@ -59,12 +73,22 @@ export interface ReadingProgress {
 export interface BookSourceRef {
   sourceId: string;
   sourceType: 'seafile' | 'webdav' | 'memos' | 'opds' | 'reader' | 'local';
+  repoId?: string;
   path: string;
   version?: string | null;
   bookUrl?: string;
   bookSourceUrl?: string;
   bookSourceName?: string;
   latestChapter?: string;
+}
+
+export interface CloudOffloadRef {
+  sourceId: string;
+  sourceType: 'seafile' | 'webdav';
+  repoId?: string;
+  remotePath: string;
+  offloadedAt: string;
+  size: number;
 }
 
 export interface BookRecord {
@@ -82,6 +106,7 @@ export interface BookRecord {
   tags: string[];
   coverDataUrl?: string;
   sourceRef?: BookSourceRef;
+  cloudOffload?: CloudOffloadRef;
   progress: ReadingProgress;
   bookTypography?: Partial<TypographySettings>;
   cleaningOverride?: Partial<ContentCleaningConfig>;
@@ -122,6 +147,8 @@ export interface TypographySettings {
   lineHeight: number; // 1.3 - 2.3
   paragraphSpacing: number; // 4 - 28 px
   marginHorizontal: number; // 12 - 48 px (portrait)
+  marginTop?: number; // 0 - 96 px
+  marginBottom?: number; // 0 - 96 px
   landscapeMarginLeft: number; // 16 - 120 px (avoid Dynamic Island on left)
   landscapeMarginRight: number; // 16 - 120 px
   textIndent: boolean;
@@ -130,6 +157,10 @@ export interface TypographySettings {
   pageTransition?: PageTransitionId;
   autoTurnIntervalSec?: number; // 2 - 60 s
   autoScrollSpeed?: number; // 12 - 120 px/s
+  backgroundImageKey?: string; // e.g. 'bg/reader-bg.bin'
+  backgroundImageOpacity?: number; // 0.1 - 0.9
+  lastLightTheme?: ReaderThemeId;
+  lastDarkTheme?: ReaderThemeId;
 }
 
 export interface TypographyPreset {
@@ -281,12 +312,44 @@ export interface DailyReadingStat {
   date: string; // YYYY-MM-DD
   seconds: number;
   sessions: number;
+  bookIds?: string[];
+  bookSeconds?: Record<string, number>;
 }
 
 export interface ReadingStatsState {
   dailyGoalMinutes: number;
   totalSeconds: number;
   daily: Record<string, DailyReadingStat>;
+}
+
+export interface ReadingHistoryItem {
+  id: string; // bookId or direct:<fileName>
+  bookId?: string;
+  title: string;
+  author: string;
+  format: BookFormat;
+  coverDataUrl?: string;
+  progressPercent: number;
+  chapterIndex: number;
+  chapterTitle?: string;
+  lastReadAt: string;
+  sourceRef?: BookSourceRef;
+}
+
+export interface HiddenRemoteDirRule {
+  id: string;
+  sourceId: string;
+  sourceName: string;
+  repoId?: string;
+  repoName?: string;
+  dirPath: string; // normalized e.g. '/成人文学'
+  addedAt: string;
+}
+
+export interface PrivacyConfig {
+  /** true = hide marked remote directories and all books/history/progress under them (default true) */
+  hideProtectedDirs: boolean;
+  hiddenDirs: HiddenRemoteDirRule[];
 }
 
 export interface CustomFontRecord {

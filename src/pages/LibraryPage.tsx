@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
+  BarChart3,
   BookOpen,
   CheckSquare,
   ChevronLeft,
@@ -10,6 +11,7 @@ import {
   FolderOpen,
   Grid2X2,
   Heart,
+  History,
   ImagePlus,
   List,
   Search,
@@ -19,6 +21,9 @@ import {
   Wand2,
 } from 'lucide-react';
 import { useAppStore } from '../stores/app-store';
+import { isBookHidden } from '../core/privacy/hidden-dirs';
+import { ReadingStatsDashboard } from '../components/ReadingStatsDashboard';
+import { ReadingHistoryModal } from '../components/ReadingHistoryModal';
 import { detectBookFormat, formatBytes } from '../core/crypto';
 import { parseBookMetaFromFileName } from '../core/export/notes-export';
 import { hapticImpact } from '../core/platform/bridge';
@@ -51,6 +56,7 @@ const FORMAT_BADGE: Record<BookFormat, { label: string; gradient: string }> = {
 export const LibraryPage: React.FC = () => {
   const {
     books,
+    privacyConfig,
     locale,
     recentReadingLimit,
     librarySortField,
@@ -83,21 +89,28 @@ export const LibraryPage: React.FC = () => {
   const [pageAnimKey, setPageAnimKey] = useState(0);
   const [importing, setImporting] = useState(false);
   const [importLabel, setImportLabel] = useState('');
+  const [showStats, setShowStats] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+
+  const visibleBooks = useMemo(
+    () => books.filter((b) => !isBookHidden(b, privacyConfig)),
+    [books, privacyConfig]
+  );
 
   const recentBooks = useMemo(() => {
-    if (!books.length) return [];
+    if (!visibleBooks.length) return [];
     const limit = Math.max(1, Math.min(10, recentReadingLimit || 5));
-    return [...books]
+    return [...visibleBooks]
       .sort((a, b) =>
         String(b.lastOpenedAt || b.addedAt).localeCompare(String(a.lastOpenedAt || a.addedAt))
       )
       .slice(0, limit);
-  }, [books, recentReadingLimit]);
+  }, [visibleBooks, recentReadingLimit]);
 
   const filteredBooks = useMemo(() => {
     const q = query.trim().toLowerCase();
     const dir = librarySortOrder === 'asc' ? 1 : -1;
-    return books
+    return visibleBooks
       .filter((b) => {
         if (filter === 'fav' && !b.favorite) return false;
         if (filter !== 'all' && filter !== 'fav' && b.format !== filter) return false;
@@ -227,6 +240,24 @@ export const LibraryPage: React.FC = () => {
           </p>
         </div>
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowHistory(true)}
+            className="p-2 rounded-full app-card shadow-xs border"
+            aria-label="阅读历史"
+            title="阅读历史记录"
+          >
+            <History className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowStats(true)}
+            className="p-2 rounded-full app-card shadow-xs border"
+            aria-label="阅读统计"
+            title="阅读统计数据看板"
+          >
+            <BarChart3 className="w-4 h-4" />
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -753,6 +784,9 @@ export const LibraryPage: React.FC = () => {
           </div>
         )}
       </main>
+
+      <ReadingStatsDashboard open={showStats} onClose={() => setShowStats(false)} />
+      <ReadingHistoryModal open={showHistory} onClose={() => setShowHistory(false)} />
     </div>
   );
 };
