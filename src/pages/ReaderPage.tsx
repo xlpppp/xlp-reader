@@ -9,6 +9,8 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   Headphones,
   ImagePlus,
   Languages,
@@ -109,6 +111,7 @@ export const ReaderPage: React.FC = () => {
     providers,
     sources,
     activeAiProviderId,
+    privacyConfig,
     cleaningConfig,
     vocabulary,
     customFonts,
@@ -308,7 +311,7 @@ export const ReaderPage: React.FC = () => {
     (async () => {
       setLoading(true);
       setLoadedChapter(null);
-      setParseStage('正在读取本地文件...');
+      setParseStage('正在读取本地或云端缓存原书...');
       setParsePercent(12);
       try {
         const bytes = book ? await getBookBytes(book.id) : directBook?.bytes || null;
@@ -1030,6 +1033,27 @@ export const ReaderPage: React.FC = () => {
                 aria-label="搜索"
               >
                 <Search className="w-4 h-4" />
+              </button>
+            )}
+            {!isDirectMode && book && (
+              <button
+                type="button"
+                onClick={() => {
+                  const nextHidden = !book.hidden;
+                  updateBookMeta(book.id, { hidden: nextHidden });
+                  void hapticImpact('medium');
+                  if (nextHidden && privacyConfig.hideProtectedDirs) {
+                    showToast('已私密隐藏此书（可在设置中关闭无痕模式恢复）');
+                    closeReader();
+                  } else {
+                    showToast(nextHidden ? '已标记为私密隐藏图书' : '已取消隐藏此书');
+                  }
+                }}
+                className="p-2 rounded-full"
+                title={book.hidden ? '取消隐藏此书' : '私密隐藏此书'}
+                aria-label={book.hidden ? '取消隐藏此书' : '私密隐藏此书'}
+              >
+                {book.hidden ? <Eye className="w-4 h-4 text-amber-500" /> : <EyeOff className="w-4 h-4" />}
               </button>
             )}
             {!isDirectMode && (

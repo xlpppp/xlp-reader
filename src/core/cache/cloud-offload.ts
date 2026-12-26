@@ -186,7 +186,11 @@ export async function fetchOffloadedBinary(opts: {
   localRelPath?: string;
 }): Promise<Uint8Array> {
   const { ref, source, secret, localRelPath } = opts;
-  const adapter = createRemoteAdapter(source, secret, undefined, ref.repoId);
+  // Always pass explicit repoId for Seafile so createRemoteAdapter uses repo root '/'
+  // instead of prepending source.rootPath a second time onto ref.remotePath.
+  const effectiveRepoId =
+    source.type === 'seafile' ? ref.repoId || source.repoId || '' : undefined;
+  const adapter = createRemoteAdapter(source, secret, undefined, effectiveRepoId || undefined);
   const bytes = await adapter.read(ref.remotePath);
   if (localRelPath) {
     try {

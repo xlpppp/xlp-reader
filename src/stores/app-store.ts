@@ -11,6 +11,7 @@ import {
   writeSecret,
 } from '../core/platform/bridge';
 import { extractEpubCoverDataUrl, parseBook } from '../core/engines/book-parser';
+import { cleanFontFileNameFallback, extractFontDisplayName } from '../core/engines/font-name';
 import { DEFAULT_CLEANING_CONFIG } from '../core/engines/content-cleaner';
 import {
   fetchRuleSubscription,
@@ -221,6 +222,7 @@ export interface AppStoreState extends PersistedData {
         BookRecord,
         | 'title'
         | 'author'
+        | 'hidden'
         | 'category'
         | 'tags'
         | 'coverDataUrl'
@@ -457,7 +459,27 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           hydrated: true,
         });
         for (const f of Array.isArray(parsed.customFonts) ? parsed.customFonts : []) {
-          void registerCustomFontFace(f);
+          void (async () => {
+            try {
+              const bytes = await readBinaryFile(`fonts/${f.id}.bin`);
+              if (bytes && f.name === cleanFontFileNameFallback(f.fileName)) {
+                const extracted = extractFontDisplayName(bytes, f.fileName);
+                if (extracted && extracted !== f.name) {
+                  set((s) => ({
+                    customFonts: s.customFonts.map((cf) =>
+                      cf.id === f.id ? { ...cf, name: extracted } : cf
+                    ),
+                  }));
+                  void get().persist();
+                  await registerCustomFontFace({ ...f, name: extracted });
+                  return;
+                }
+              }
+            } catch {
+              // ignore
+            }
+            await registerCustomFontFace(f);
+          })();
         }
         void get().hydrateMissingEpubCovers();
         return;
@@ -715,7 +737,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const local = await readBinaryFile(`books/${bookId}.bin`);
     if (local && local.byteLength > 0) return local;
 
-    // Fallback: fetch from cloudOffload or original Seafile/WebDAV sourceRef
+    // Fallback 1: fetch from book.cloudOffload
     const state = get();
     const book = state.books.find((b) => b.id === bookId);
     if (!book) return null;
@@ -731,7 +753,44 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             secret,
             localRelPath: `books/${bookId}.bin`,
           });
-          state.showToast('已从云端缓存提取原书');
+          state.showToast('已从云端缓存自动下载原书');
+          return bytes;
+        } catch {
+          // continue to cacheOffloadConfig / sourceRef fallback
+        }
+      }
+    }
+
+    // Fallback 2: fetch from configured remote cacheOffloadConfig directory ({targetDir}/books/{bookId}.bin)
+    if (state.cacheOffloadConfig?.sourceId) {
+      const cacheSrc = state.sources.find(
+        (s) =>
+          s.id === state.cacheOffloadConfig.sourceId &&
+          (s.type === 'seafile' || s.type === 'webdav')
+      );
+      if (cacheSrc) {
+        try {
+          const secret = await state.getSourceSecret(cacheSrc.id);
+          const baseDir = normalizeRemotePath(state.cacheOffloadConfig.targetDir || '/xlp-reader-cache');
+          const remotePath = `${baseDir === '/' ? '' : baseDir}/books/${bookId}.bin`;
+          const repoId =
+            cacheSrc.type === 'seafile'
+              ? state.cacheOffloadConfig.repoId || cacheSrc.repoId
+              : undefined;
+          const bytes = await fetchOffloadedBinary({
+            ref: {
+              sourceId: cacheSrc.id,
+              sourceType: cacheSrc.type === 'seafile' ? 'seafile' : 'webdav',
+              repoId,
+              remotePath,
+              offloadedAt: new Date().toISOString(),
+              size: book.size || 0,
+            },
+            source: cacheSrc,
+            secret,
+            localRelPath: `books/${bookId}.bin`,
+          });
+          state.showToast('已从远程缓存目录自动下载原书');
           return bytes;
         } catch {
           // continue to sourceRef fallback
@@ -739,6 +798,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       }
     }
 
+    // Fallback 3: fetch from original Seafile/WebDAV sourceRef
     if (
       book.sourceRef &&
       (book.sourceRef.sourceType === 'seafile' || book.sourceRef.sourceType === 'webdav')
@@ -747,7 +807,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (src) {
         try {
           const secret = await state.getSourceSecret(src.id);
-          const adapter = createRemoteAdapter(src, secret, undefined, book.sourceRef.repoId);
+          const effectiveRepoId =
+            src.type === 'seafile' ? book.sourceRef.repoId || src.repoId : undefined;
+          const adapter = createRemoteAdapter(src, secret, undefined, effectiveRepoId);
           const bytes = await adapter.read(book.sourceRef.path);
           await writeBinaryFile(`books/${bookId}.bin`, bytes);
           state.showToast('已从远程文件源重新提取原书');
@@ -1550,20 +1612,58 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
     const state = get();
     const ref = state.offloadedAudioMap[cacheKey];
-    if (!ref) return null;
-    const src = state.sources.find((s) => s.id === ref.sourceId);
-    if (!src) return null;
-    try {
-      const secret = await state.getSourceSecret(src.id);
-      return await fetchOffloadedBinary({
-        ref,
-        source: src,
-        secret,
-        localRelPath: `audio/${cacheKey}.bin`,
-      });
-    } catch {
-      return null;
+    if (ref) {
+      const src = state.sources.find((s) => s.id === ref.sourceId);
+      if (src) {
+        try {
+          const secret = await state.getSourceSecret(src.id);
+          return await fetchOffloadedBinary({
+            ref,
+            source: src,
+            secret,
+            localRelPath: `audio/${cacheKey}.bin`,
+          });
+        } catch {
+          // fallback below
+        }
+      }
     }
+
+    if (state.cacheOffloadConfig?.sourceId) {
+      const cacheSrc = state.sources.find(
+        (s) =>
+          s.id === state.cacheOffloadConfig.sourceId &&
+          (s.type === 'seafile' || s.type === 'webdav')
+      );
+      if (cacheSrc) {
+        try {
+          const secret = await state.getSourceSecret(cacheSrc.id);
+          const baseDir = normalizeRemotePath(state.cacheOffloadConfig.targetDir || '/xlp-reader-cache');
+          const remotePath = `${baseDir === '/' ? '' : baseDir}/audio/${cacheKey}.bin`;
+          const repoId =
+            cacheSrc.type === 'seafile'
+              ? state.cacheOffloadConfig.repoId || cacheSrc.repoId
+              : undefined;
+          return await fetchOffloadedBinary({
+            ref: {
+              sourceId: cacheSrc.id,
+              sourceType: cacheSrc.type === 'seafile' ? 'seafile' : 'webdav',
+              repoId,
+              remotePath,
+              offloadedAt: new Date().toISOString(),
+              size: 0,
+            },
+            source: cacheSrc,
+            secret,
+            localRelPath: `audio/${cacheKey}.bin`,
+          });
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    return null;
   },
 
   async applyCloudOffloadResult(bookUpdates, audioUpdates) {
@@ -1620,7 +1720,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     const ext = fileName.split('.').pop()?.toLowerCase() || 'ttf';
     const format: CustomFontRecord['format'] =
       ext === 'woff2' ? 'woff2' : ext === 'otf' ? 'opentype' : 'truetype';
-    const name = fileName.replace(/\.[^.]+$/, '').replace(/['"]/g, '').trim() || 'CustomFont';
+    const name = extractFontDisplayName(bytes, fileName);
     const record: CustomFontRecord = {
       id: createId('font'),
       name,

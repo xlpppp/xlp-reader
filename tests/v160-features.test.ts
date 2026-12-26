@@ -8,6 +8,7 @@ import {
   normalizeRemotePath,
 } from '../src/core/privacy/hidden-dirs';
 import { READER_THEMES } from '../src/i18n/themes';
+import { extractFontDisplayName } from '../src/core/engines/font-name';
 import { SeafileSource } from '../src/core/sources/remote-sources';
 import type { BookRecord, PrivacyConfig, ReadingHistoryItem } from '../src/core/types';
 
@@ -163,5 +164,41 @@ describe('v1.6.0 hidden remote directories (zero-trace privacy)', () => {
     const res = await sf.createDirectory('/Ebook/cache');
     expect(res.created).toBe(false);
     expect(mkdirCalls).toBe(0);
+  });
+
+  it('extracts Chinese font display name from SFNT name table', () => {
+    // Build minimal valid TTF binary with a Windows Simplified Chinese (0x0804) Full Font Name (nameID=4)
+    const zhName = '霞鹜文楷';
+    const strBytes = new Uint8Array(zhName.length * 2);
+    for (let i = 0; i < zhName.length; i++) {
+      const c = zhName.charCodeAt(i);
+      strBytes[i * 2] = (c >> 8) & 0xff;
+      strBytes[i * 2 + 1] = c & 0xff;
+    }
+    const nameTableOffset = 28; // 12-byte offset table + 16-byte table record
+    const nameTableLen = 6 + 12 + strBytes.length;
+    const buf = new Uint8Array(nameTableOffset + nameTableLen);
+    const view = new DataView(buf.buffer);
+    view.setUint32(0, 0x00010000, false); // TrueType
+    view.setUint16(4, 1, false); // numTables = 1
+    view.setUint32(12, 0x6e616d65, false); // 'name'
+    view.setUint32(20, nameTableOffset, false);
+    view.setUint32(24, nameTableLen, false);
+    // name table header
+    view.setUint16(nameTableOffset + 0, 0, false);
+    view.setUint16(nameTableOffset + 2, 1, false); // count = 1
+    view.setUint16(nameTableOffset + 4, 6 + 12, false); // stringOffset
+    // NameRecord: platform=3 (Windows), encoding=1, language=0x0804 (zh-CN), nameID=4
+    const nr = nameTableOffset + 6;
+    view.setUint16(nr + 0, 3, false);
+    view.setUint16(nr + 2, 1, false);
+    view.setUint16(nr + 4, 0x0804, false);
+    view.setUint16(nr + 6, 4, false);
+    view.setUint16(nr + 8, strBytes.length, false);
+    view.setUint16(nr + 10, 0, false);
+    buf.set(strBytes, nameTableOffset + 18);
+
+    expect(extractFontDisplayName(buf, 'LXGWWenKai-Regular.ttf')).toBe('霞鹜文楷');
+    expect(extractFontDisplayName(new Uint8Array([0x77, 0x4f, 0x46, 0x32]), 'MyFont.woff2')).toBe('MyFont');
   });
 });

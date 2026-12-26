@@ -115,6 +115,7 @@ export interface BookRecord {
   lastOpenedAt?: string;
   readCount?: number;
   favorite: boolean;
+  hidden?: boolean;
   category: string;
   tags: string[];
   coverDataUrl?: string;

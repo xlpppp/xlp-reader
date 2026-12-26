@@ -68,10 +68,14 @@ export function isRemoteEntryHidden(
  * Check if a book in the library belongs to any hidden remote directory.
  */
 export function isBookHidden(
-  book: Pick<BookRecord, 'sourceRef' | 'cloudOffload'> | null | undefined,
+  book: Pick<BookRecord, 'hidden' | 'sourceRef' | 'cloudOffload'> | null | undefined,
   privacyConfig: PrivacyConfig
 ): boolean {
-  if (!book || !privacyConfig.hideProtectedDirs || !privacyConfig.hiddenDirs.length) {
+  if (!book || !privacyConfig.hideProtectedDirs) {
+    return false;
+  }
+  if (book.hidden) return true;
+  if (!privacyConfig.hiddenDirs.length) {
     return false;
   }
   if (
