@@ -37,6 +37,7 @@ import type {
   BookmarkRecord,
   BookRecord,
   BookSourceRef,
+  CacheOffloadConfig,
   CleaningRule,
   CloudOffloadRef,
   ContentCleaningConfig,
@@ -94,8 +95,22 @@ interface PersistedData {
   readingHistory: ReadingHistoryItem[];
   privacyConfig: PrivacyConfig;
   offloadedAudioMap: Record<string, CloudOffloadRef>;
+  cacheOffloadConfig: CacheOffloadConfig;
   customFonts: CustomFontRecord[];
 }
+
+const DEFAULT_CACHE_OFFLOAD_CONFIG: CacheOffloadConfig = {
+  sourceId: '',
+  sourceName: '',
+  repoId: '',
+  repoName: '',
+  targetDir: '/xlp-reader-cache',
+  includeBooks: true,
+  includeAudio: true,
+  autoEnabled: false,
+  autoIntervalMinutes: 1440,
+  lastOffloadAt: '',
+};
 
 const DEFAULT_BACKUP_CONFIG: BackupConfig = {
   sourceMode: 'reuse',
@@ -251,6 +266,7 @@ export interface AppStoreState extends PersistedData {
     bookUpdates: Record<string, CloudOffloadRef>,
     audioUpdates: Record<string, CloudOffloadRef>
   ): Promise<void>;
+  updateCacheOffloadConfig(patch: Partial<CacheOffloadConfig>): void;
   setReaderBackgroundImage(bytes: Uint8Array | null): Promise<void>;
   addCustomFont(fileName: string, bytes: Uint8Array): Promise<CustomFontRecord>;
   deleteCustomFont(id: string): Promise<void>;
@@ -346,6 +362,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   readingHistory: [],
   privacyConfig: { ...DEFAULT_PRIVACY_CONFIG },
   offloadedAudioMap: {},
+  cacheOffloadConfig: { ...DEFAULT_CACHE_OFFLOAD_CONFIG },
   customFonts: [],
 
   activeTab: 'library',
@@ -432,6 +449,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             parsed.offloadedAudioMap && typeof parsed.offloadedAudioMap === 'object'
               ? parsed.offloadedAudioMap
               : {},
+          cacheOffloadConfig: {
+            ...DEFAULT_CACHE_OFFLOAD_CONFIG,
+            ...(parsed.cacheOffloadConfig || {}),
+          },
           customFonts: Array.isArray(parsed.customFonts) ? parsed.customFonts : [],
           hydrated: true,
         });
@@ -480,6 +501,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       readingHistory: s.readingHistory,
       privacyConfig: s.privacyConfig,
       offloadedAudioMap: s.offloadedAudioMap,
+      cacheOffloadConfig: s.cacheOffloadConfig,
       customFonts: s.customFonts,
     };
     await writeKv(STATE_KEY, JSON.stringify(payload));
@@ -1553,8 +1575,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         ...s.offloadedAudioMap,
         ...audioUpdates,
       },
+      cacheOffloadConfig: {
+        ...s.cacheOffloadConfig,
+        lastOffloadAt: new Date().toISOString(),
+      },
     }));
     await get().persist();
+  },
+
+  updateCacheOffloadConfig(patch) {
+    set((s) => ({
+      cacheOffloadConfig: {
+        ...s.cacheOffloadConfig,
+        ...patch,
+      },
+    }));
+    void get().persist();
   },
 
   async setReaderBackgroundImage(bytes) {

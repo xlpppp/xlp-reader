@@ -8,6 +8,7 @@ import {
   normalizeRemotePath,
 } from '../src/core/privacy/hidden-dirs';
 import { READER_THEMES } from '../src/i18n/themes';
+import { SeafileSource } from '../src/core/sources/remote-sources';
 import type { BookRecord, PrivacyConfig, ReadingHistoryItem } from '../src/core/types';
 
 describe('v1.6.0 hidden remote directories (zero-trace privacy)', () => {
@@ -127,5 +128,40 @@ describe('v1.6.0 hidden remote directories (zero-trace privacy)', () => {
     expect(themes.length).toBe(12);
     expect(themes.filter((t) => !t.isDark).length).toBe(7);
     expect(themes.filter((t) => t.isDark).length).toBe(5);
+  });
+
+  it('skips Seafile mkdir when target directory already exists (prevents cache (1) duplicates)', async () => {
+    let mkdirCalls = 0;
+    const mockFetcher = async (url: string, init?: RequestInit) => {
+      if ((init?.method || 'GET').toUpperCase() === 'POST') {
+        mkdirCalls++;
+        return {
+          ok: true,
+          status: 201,
+          headers: new Headers(),
+          arrayBuffer: async () => new ArrayBuffer(0),
+          text: async () => 'created',
+          json: async () => ({}),
+        };
+      }
+      // GET parent directory listing containing existing "cache" dir
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        arrayBuffer: async () => new ArrayBuffer(0),
+        text: async () => '[]',
+        json: async () => [{ name: 'cache', type: 'dir', id: 'abc', mtime: 1 }],
+      };
+    };
+    const sf = new SeafileSource({
+      baseUrl: 'https://seafile.example.com',
+      repoId: '11111111-2222-3333-4444-555555555555',
+      token: 'tok',
+      fetcher: mockFetcher as never,
+    });
+    const res = await sf.createDirectory('/Ebook/cache');
+    expect(res.created).toBe(false);
+    expect(mkdirCalls).toBe(0);
   });
 });

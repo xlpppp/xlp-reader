@@ -229,6 +229,20 @@ export class SeafileSource implements RemoteSourceAdapter {
   async createDirectory(path: string, { signal }: { signal?: AbortSignal } = {}): Promise<{ created: boolean }> {
     const dir = safePath(path);
     if (dir === '/') throw new Error('Invalid directory path');
+    // Seafile's operation=mkdir silently auto-renames existing folders into "name (1)", "name (2)", ...
+    // Always check parent directory listing first to prevent duplicate numbered folders.
+    const split = dir.lastIndexOf('/');
+    const parentDir = split > 0 ? dir.slice(0, split) : '/';
+    const targetName = dir.slice(split + 1);
+    try {
+      const siblings = await this.list(parentDir, signal);
+      if (siblings.some((entry) => entry.kind === 'directory' && entry.name === targetName)) {
+        return { created: false };
+      }
+    } catch {
+      // If parentDir cannot be listed yet, proceed to mkdir
+    }
+
     const u = new URL(this.base.href.replace(/\/$/, '') + `/api2/repos/${this.repoId}/dir/`);
     u.searchParams.set('p', pathJoin(this.root, dir));
     const body = new URLSearchParams({ operation: 'mkdir' });

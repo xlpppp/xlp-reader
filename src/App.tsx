@@ -10,8 +10,9 @@ import { AudioPage } from './pages/AudioPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { ReaderPage } from './pages/ReaderPage';
 import { AppLockOverlay } from './components/AppLockOverlay';
+import { offloadLocalCacheToRemote } from './core/cache/cloud-offload';
 import { base64ToBytes } from './core/crypto';
-import { isNative } from './core/platform/bridge';
+import { getCacheStats, isNative } from './core/platform/bridge';
 import { APP_SKINS, t } from './i18n/themes';
 
 export const App: React.FC = () => {
@@ -25,13 +26,82 @@ export const App: React.FC = () => {
     appTheme,
     appSkin,
     securityConfig,
+    cacheOffloadConfig,
+    sources,
+    books,
     hydrate,
     setActiveTab,
     importBookBytes,
     setOpenBookId,
     setLocked,
+    getSourceSecret,
+    applyCloudOffloadResult,
     showToast,
   } = useAppStore();
+
+  // Auto-offload local books/audio cache on schedule when enabled
+  useEffect(() => {
+    if (!hydrated || !cacheOffloadConfig.autoEnabled || !cacheOffloadConfig.sourceId) return;
+    let running = false;
+    const checkAndRun = async () => {
+      if (running) return;
+      const intervalMs = Math.max(30, cacheOffloadConfig.autoIntervalMinutes || 1440) * 60 * 1000;
+      const lastTs = cacheOffloadConfig.lastOffloadAt ? Date.parse(cacheOffloadConfig.lastOffloadAt) : 0;
+      if (Number.isFinite(lastTs) && lastTs > 0 && Date.now() - lastTs < intervalMs) return;
+
+      const targetSource = sources.find(
+        (s) => s.id === cacheOffloadConfig.sourceId && (s.type === 'seafile' || s.type === 'webdav')
+      );
+      if (!targetSource) return;
+
+      const stats = await getCacheStats();
+      const hasBooks = cacheOffloadConfig.includeBooks && stats.booksCount > 0;
+      const hasAudio = cacheOffloadConfig.includeAudio && stats.audioCount > 0;
+      if (!hasBooks && !hasAudio) return;
+
+      running = true;
+      try {
+        const secret = await getSourceSecret(targetSource.id);
+        const summary = await offloadLocalCacheToRemote({
+          source: targetSource,
+          secret,
+          repoId: cacheOffloadConfig.repoId || targetSource.repoId,
+          targetDir: cacheOffloadConfig.targetDir || '/xlp-reader-cache',
+          includeBooks: cacheOffloadConfig.includeBooks,
+          includeAudio: cacheOffloadConfig.includeAudio,
+          books,
+        });
+        if (summary.booksMoved > 0 || summary.audioMoved > 0) {
+          await applyCloudOffloadResult(summary.bookUpdates, summary.audioUpdates);
+        }
+      } catch {
+        // Silent background auto-offload; user can also trigger manually in Settings
+      } finally {
+        running = false;
+      }
+    };
+
+    const startupTimer = setTimeout(() => void checkAndRun(), 8000);
+    const periodicTimer = setInterval(() => void checkAndRun(), 5 * 60 * 1000);
+    return () => {
+      clearTimeout(startupTimer);
+      clearInterval(periodicTimer);
+    };
+  }, [
+    hydrated,
+    cacheOffloadConfig.autoEnabled,
+    cacheOffloadConfig.sourceId,
+    cacheOffloadConfig.repoId,
+    cacheOffloadConfig.targetDir,
+    cacheOffloadConfig.includeBooks,
+    cacheOffloadConfig.includeAudio,
+    cacheOffloadConfig.autoIntervalMinutes,
+    cacheOffloadConfig.lastOffloadAt,
+    sources,
+    books,
+    getSourceSecret,
+    applyCloudOffloadResult,
+  ]);
 
   useEffect(() => {
     void hydrate();

@@ -91,6 +91,19 @@ export interface CloudOffloadRef {
   size: number;
 }
 
+export interface CacheOffloadConfig {
+  sourceId: string;
+  sourceName?: string;
+  repoId?: string;
+  repoName?: string;
+  targetDir: string;
+  includeBooks: boolean;
+  includeAudio: boolean;
+  autoEnabled: boolean;
+  autoIntervalMinutes: number;
+  lastOffloadAt: string;
+}
+
 export interface BookRecord {
   id: string; // Content SHA-256 hex
   fileName: string;

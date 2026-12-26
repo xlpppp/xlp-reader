@@ -21,6 +21,7 @@ export interface OffloadSummary {
   skipped: number;
   failed: number;
   freedBytes: number;
+  lastError?: string;
   bookUpdates: Record<string, CloudOffloadRef>;
   audioUpdates: Record<string, CloudOffloadRef>;
 }
@@ -34,11 +35,21 @@ async function ensureRemoteSubdir(
   const parts = norm.split('/').filter(Boolean);
   let cur = '';
   for (const part of parts) {
+    const parent = cur || '/';
     cur += `/${part}`;
+    let exists = false;
     try {
-      await adapter.createDirectory(cur);
+      const entries = await adapter.list(parent);
+      exists = entries.some((e) => e.kind === 'directory' && e.name === part);
     } catch {
-      // Directory may already exist
+      exists = false;
+    }
+    if (!exists) {
+      try {
+        await adapter.createDirectory(cur);
+      } catch {
+        // Directory may already exist on WebDAV (405/409)
+      }
     }
   }
 }
@@ -119,8 +130,9 @@ export async function offloadLocalCacheToRemote(opts: {
         offloadedAt: new Date().toISOString(),
         size: bytes.byteLength,
       };
-    } catch {
+    } catch (err) {
       summary.failed++;
+      summary.lastError = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -153,8 +165,9 @@ export async function offloadLocalCacheToRemote(opts: {
         offloadedAt: new Date().toISOString(),
         size: bytes.byteLength,
       };
-    } catch {
+    } catch (err) {
       summary.failed++;
+      summary.lastError = err instanceof Error ? err.message : String(err);
     }
   }
 

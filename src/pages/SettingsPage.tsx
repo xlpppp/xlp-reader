@@ -23,6 +23,7 @@ import {
   Upload,
   Volume2,
 } from 'lucide-react';
+import pkg from '../../package.json';
 import { useAppStore } from '../stores/app-store';
 import { createId, formatBytes } from '../core/crypto';
 import {
@@ -101,6 +102,7 @@ export const SettingsPage: React.FC = () => {
     readingStats,
     privacyConfig,
     offloadedAudioMap,
+    cacheOffloadConfig,
     customFonts,
     setLocale,
     setAppTheme,
@@ -111,6 +113,7 @@ export const SettingsPage: React.FC = () => {
     setHideProtectedDirs,
     removeHiddenRemoteDir,
     applyCloudOffloadResult,
+    updateCacheOffloadConfig,
     saveSource,
     deleteSource,
     reorderSources,
@@ -152,10 +155,56 @@ export const SettingsPage: React.FC = () => {
     initialRepoId?: string;
     initialDir?: string;
   } | null>(null);
-  const [offloadIncludeBooks, setOffloadIncludeBooks] = useState(true);
-  const [offloadIncludeAudio, setOffloadIncludeAudio] = useState(true);
   const [offloadProgress, setOffloadProgress] = useState<OffloadProgress | null>(null);
   const [showStatsDashboard, setShowStatsDashboard] = useState(false);
+
+  const runCacheOffloadNow = async (override?: {
+    source: SourceProfile;
+    secret: string;
+    repoId?: string;
+    targetDir: string;
+  }) => {
+    const targetSource =
+      override?.source ||
+      sources.find(
+        (s) => s.id === cacheOffloadConfig.sourceId && (s.type === 'seafile' || s.type === 'webdav')
+      );
+    if (!targetSource) {
+      showToast('请先选择缓存转移目标目录');
+      return;
+    }
+    const targetSecret = override ? override.secret : await getSourceSecret(targetSource.id);
+    const repoId = override ? override.repoId : cacheOffloadConfig.repoId || targetSource.repoId;
+    const targetDir = override ? override.targetDir : cacheOffloadConfig.targetDir || '/xlp-reader-cache';
+
+    try {
+      const summary = await offloadLocalCacheToRemote({
+        source: targetSource,
+        secret: targetSecret,
+        repoId,
+        targetDir,
+        includeBooks: cacheOffloadConfig.includeBooks,
+        includeAudio: cacheOffloadConfig.includeAudio,
+        books,
+        onProgress: (p) => setOffloadProgress(p),
+      });
+      await applyCloudOffloadResult(summary.bookUpdates, summary.audioUpdates);
+      await refreshCacheStats();
+      if (summary.failed > 0 && summary.booksMoved === 0 && summary.audioMoved === 0) {
+        showToast(`转移失败（${summary.failed}项）：${summary.lastError || '请检查网络与目录权限'}`);
+      } else {
+        showToast(
+          `转移完成：${summary.booksMoved} 本书 + ${summary.audioMoved} 音频，释放 ${formatBytes(summary.freedBytes)}${
+            summary.failed ? `（失败 ${summary.failed}${summary.lastError ? `: ${summary.lastError}` : ''}）` : ''
+          }`
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '云端缓存转移失败');
+    } finally {
+      setOffloadProgress(null);
+    }
+  };
 
   // Content Cleaning & TTS Pronunciation rule inputs
   const [newRuleName, setNewRuleName] = useState('');
@@ -739,7 +788,7 @@ export const SettingsPage: React.FC = () => {
     <div className="flex flex-col h-full app-shell-bg">
       <header className="pt-safe px-5 pb-3">
         <h1 className="text-2xl font-bold tracking-tight">设置中心</h1>
-        <p className="text-xs opacity-60">v1.5.0 · 支持多阅读书源 (v3/Pro)</p>
+        <p className="text-xs opacity-60">v{pkg.version} · 支持多阅读书源 (v3/Pro)</p>
       </header>
 
       {/* Section Tabs */}
@@ -1051,8 +1100,8 @@ export const SettingsPage: React.FC = () => {
                   <label className="flex items-center gap-1.5">
                     <input
                       type="checkbox"
-                      checked={offloadIncludeBooks}
-                      onChange={(e) => setOffloadIncludeBooks(e.target.checked)}
+                      checked={cacheOffloadConfig.includeBooks}
+                      onChange={(e) => updateCacheOffloadConfig({ includeBooks: e.target.checked })}
                       className="accent-amber-600"
                     />
                     本地图书原件
@@ -1060,13 +1109,100 @@ export const SettingsPage: React.FC = () => {
                   <label className="flex items-center gap-1.5">
                     <input
                       type="checkbox"
-                      checked={offloadIncludeAudio}
-                      onChange={(e) => setOffloadIncludeAudio(e.target.checked)}
+                      checked={cacheOffloadConfig.includeAudio}
+                      onChange={(e) => updateCacheOffloadConfig({ includeAudio: e.target.checked })}
                       className="accent-amber-600"
                     />
                     听书音频缓存
                   </label>
                 </div>
+
+                {/* Saved target directory display */}
+                {cacheOffloadConfig.sourceId && (
+                  <div className="px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 flex items-center justify-between gap-2 text-[11px]">
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">
+                        目标：{cacheOffloadConfig.sourceName || '已选远程源'}
+                        {cacheOffloadConfig.repoName ? ` · ${cacheOffloadConfig.repoName}` : ''}
+                      </div>
+                      <div className="font-mono opacity-65 truncate">
+                        {cacheOffloadConfig.targetDir || '/xlp-reader-cache'}
+                      </div>
+                      {cacheOffloadConfig.lastOffloadAt && (
+                        <div className="opacity-50 mt-0.5">
+                          上次转移：{new Date(cacheOffloadConfig.lastOffloadAt).toLocaleString()}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={Boolean(offloadProgress)}
+                      onClick={async () => {
+                        const remoteSources = sources.filter(
+                          (s) => s.type === 'seafile' || s.type === 'webdav'
+                        );
+                        if (!remoteSources.length) {
+                          showToast('请先在「文件源」配置 Seafile 或 WebDAV 源');
+                          return;
+                        }
+                        const current =
+                          remoteSources.find((s) => s.id === cacheOffloadConfig.sourceId) ||
+                          remoteSources[0];
+                        const sec = await getSourceSecret(current.id);
+                        setPickerState({
+                          mode: 'offload',
+                          source: current,
+                          secret: sec,
+                          initialRepoId: cacheOffloadConfig.repoId || current.repoId || '',
+                          initialDir: cacheOffloadConfig.targetDir || '/xlp-reader-cache',
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-600 font-semibold shrink-0"
+                    >
+                      更改目录
+                    </button>
+                  </div>
+                )}
+
+                {/* Auto-offload toggle & interval (reusing 10 backup intervals) */}
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(cacheOffloadConfig.autoEnabled)}
+                      onChange={(e) => {
+                        if (e.target.checked && !cacheOffloadConfig.sourceId) {
+                          showToast('请先选择一次缓存转移目标目录后再开启自动转移');
+                          return;
+                        }
+                        updateCacheOffloadConfig({ autoEnabled: e.target.checked });
+                      }}
+                      className="accent-amber-600"
+                    />
+                    <span>定时自动转移缓存</span>
+                  </label>
+                  <select
+                    value={cacheOffloadConfig.autoIntervalMinutes || 1440}
+                    onChange={(e) =>
+                      updateCacheOffloadConfig({
+                        autoIntervalMinutes: Number(e.target.value) || 1440,
+                      })
+                    }
+                    className="px-2.5 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 text-xs outline-none"
+                  >
+                    <option value={30}>每 30 分钟</option>
+                    <option value={60}>每 1 小时</option>
+                    <option value={180}>每 3 小时</option>
+                    <option value={360}>每 6 小时</option>
+                    <option value={720}>每 12 小时</option>
+                    <option value={1440}>每 24 小时</option>
+                    <option value={4320}>每 3 天</option>
+                    <option value={7200}>每 5 天</option>
+                    <option value={10080}>每 7 天</option>
+                    <option value={43200}>每 30 天</option>
+                  </select>
+                </div>
+
                 {offloadProgress && (
                   <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-1">
                     <div className="flex items-center justify-between text-[11px] font-medium text-amber-700 dark:text-amber-300">
@@ -1089,8 +1225,15 @@ export const SettingsPage: React.FC = () => {
                 )}
                 <button
                   type="button"
-                  disabled={Boolean(offloadProgress) || (!offloadIncludeBooks && !offloadIncludeAudio)}
+                  disabled={
+                    Boolean(offloadProgress) ||
+                    (!cacheOffloadConfig.includeBooks && !cacheOffloadConfig.includeAudio)
+                  }
                   onClick={async () => {
+                    if (cacheOffloadConfig.sourceId) {
+                      await runCacheOffloadNow();
+                      return;
+                    }
                     const remoteSources = sources.filter(
                       (s) => s.type === 'seafile' || s.type === 'webdav'
                     );
@@ -1110,7 +1253,11 @@ export const SettingsPage: React.FC = () => {
                   }}
                   className="w-full py-2.5 rounded-xl bg-amber-600 text-white font-semibold disabled:opacity-50"
                 >
-                  {offloadProgress ? '正在转移至云端...' : '选择远程目录并一键转移'}
+                  {offloadProgress
+                    ? '正在转移至云端...'
+                    : cacheOffloadConfig.sourceId
+                      ? '立即一键转移缓存'
+                      : '初次选择远程目录并转移'}
                 </button>
               </div>
             </section>
@@ -2694,29 +2841,24 @@ export const SettingsPage: React.FC = () => {
                 targetSource.id === pickerState.source.id
                   ? pickerState.secret
                   : await getSourceSecret(targetSource.id);
+              const isFirstTime = !cacheOffloadConfig.sourceId;
+              updateCacheOffloadConfig({
+                sourceId: targetSource.id,
+                sourceName: targetSource.name,
+                repoId: sel.repoId || targetSource.repoId || '',
+                repoName: sel.repoName || '',
+                targetDir: sel.directory,
+              });
               setPickerState(null);
-              try {
-                const summary = await offloadLocalCacheToRemote({
+              if (isFirstTime) {
+                await runCacheOffloadNow({
                   source: targetSource,
                   secret: targetSecret,
-                  repoId: sel.repoId,
+                  repoId: sel.repoId || targetSource.repoId,
                   targetDir: sel.directory,
-                  includeBooks: offloadIncludeBooks,
-                  includeAudio: offloadIncludeAudio,
-                  books,
-                  onProgress: (p) => setOffloadProgress(p),
                 });
-                await applyCloudOffloadResult(summary.bookUpdates, summary.audioUpdates);
-                await refreshCacheStats();
-                showToast(
-                  `转移完成：${summary.booksMoved} 本书 + ${summary.audioMoved} 音频，释放 ${formatBytes(summary.freedBytes)}${
-                    summary.failed ? `（失败 ${summary.failed}）` : ''
-                  }`
-                );
-              } catch (err) {
-                showToast(err instanceof Error ? err.message : '云端缓存转移失败');
-              } finally {
-                setOffloadProgress(null);
+              } else {
+                showToast(`已更新缓存转移目标：${targetSource.name} · ${sel.directory}`);
               }
               return;
             }

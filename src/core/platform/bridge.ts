@@ -533,27 +533,58 @@ export async function nativeFetch(url: string, init: RequestInit = {}): Promise<
   } else if (typeof init.body === 'string') {
     data = init.body;
   } else if (init.body instanceof FormData) {
-    // Native multipart upload via standard fetch when FormData is used, or convert simple fields
-    const entries: Record<string, unknown> = {};
+    // Build multipart/form-data binary payload directly and send via CapacitorHttp
+    // so iOS WKWebView / Android WebView uploads to Seafile/WebDAV completely bypass CORS.
+    const entries: Array<[string, FormDataEntryValue]> = [];
     let hasBlob = false;
     init.body.forEach((v, k) => {
       if (v instanceof Blob) hasBlob = true;
-      entries[k] = v;
+      entries.push([k, v]);
     });
     if (hasBlob) {
-      // Fallback to fetch for FormData with binary blobs if server allows CORS, else encode
-      const res = await fetch(url, init);
-      return {
-        ok: res.ok,
-        status: res.status,
-        headers: res.headers,
-        arrayBuffer: () => res.arrayBuffer(),
-        text: () => res.text(),
-        json: <T = unknown>() => res.json() as Promise<T>,
-      };
+      const boundary = `----XlpReaderBoundary${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+      const encoder = new TextEncoder();
+      const chunks: Uint8Array[] = [];
+      for (const [key, val] of entries) {
+        const safeKey = key.replace(/"/g, '%22');
+        if (val instanceof Blob) {
+          const fileName =
+            typeof (val as File).name === 'string' && (val as File).name
+              ? (val as File).name.replace(/"/g, '%22')
+              : 'upload.bin';
+          const mime = val.type || 'application/octet-stream';
+          chunks.push(
+            encoder.encode(
+              `--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"; filename="${fileName}"\r\nContent-Type: ${mime}\r\n\r\n`
+            )
+          );
+          chunks.push(new Uint8Array(await val.arrayBuffer()));
+          chunks.push(encoder.encode('\r\n'));
+        } else {
+          chunks.push(
+            encoder.encode(
+              `--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"\r\n\r\n${String(val)}\r\n`
+            )
+          );
+        }
+      }
+      chunks.push(encoder.encode(`--${boundary}--\r\n`));
+      const totalLen = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+      const bodyBytes = new Uint8Array(totalLen);
+      let offset = 0;
+      for (const c of chunks) {
+        bodyBytes.set(c, offset);
+        offset += c.byteLength;
+      }
+      headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`;
+      data = bytesToBase64(bodyBytes);
+      dataType = 'file';
+    } else {
+      const obj: Record<string, string> = {};
+      for (const [k, v] of entries) obj[k] = String(v);
+      data = obj;
+      dataType = 'formData';
     }
-    data = entries;
-    dataType = 'formData';
   }
 
   const acceptHeader = (headers['Accept'] || headers['accept'] || '').toLowerCase();
