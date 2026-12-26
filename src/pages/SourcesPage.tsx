@@ -8,6 +8,7 @@ import {
   EyeOff,
   FileText,
   Folder,
+  Home,
   Lock,
   Plus,
   RefreshCw,
@@ -16,7 +17,7 @@ import {
   Star,
 } from 'lucide-react';
 import { useAppStore } from '../stores/app-store';
-import { isRemoteEntryHidden } from '../core/privacy/hidden-dirs';
+import { isRemoteEntryHidden, normalizeRemotePath } from '../core/privacy/hidden-dirs';
 import {
   createRemoteAdapter,
   fetchSeafileRepos,
@@ -47,6 +48,7 @@ export const SourcesPage: React.FC = () => {
     openDirectBook,
     setOpenBookId,
     setActiveTab,
+    saveSource,
     toggleFavoriteDir,
     addHiddenRemoteDir,
     showToast,
@@ -109,7 +111,11 @@ export const SourcesPage: React.FC = () => {
     }
   };
 
-  const loadDirectory = async (path = currentPath, repoOverride?: string) => {
+  const loadDirectory = async (
+    path = currentPath,
+    repoOverride?: string,
+    fallbackToRootOnError = false
+  ) => {
     if (!activeSource) return;
     setLoading(true);
     setLoadError(null);
@@ -174,6 +180,11 @@ export const SourcesPage: React.FC = () => {
         setMemos([]);
       }
     } catch (err) {
+      if (fallbackToRootOnError && path !== '/') {
+        await loadDirectory('/', repoOverride, false);
+        showToast(`默认目录 ${path} 无法访问，已回退到根目录`);
+        return;
+      }
       const msg = err instanceof Error ? err.message : '连接文件源失败';
       setLoadError(msg);
       showToast(msg);
@@ -185,6 +196,7 @@ export const SourcesPage: React.FC = () => {
   useEffect(() => {
     if (!activeSource) return;
     setSelectedId(activeSource.id);
+    const defaultDir = normalizeRemotePath(activeSource.rootPath || '/');
     if (activeSource.type === 'seafile') {
       const initialRepo = activeSource.repoId || '';
       setActiveRepoId(initialRepo);
@@ -192,14 +204,18 @@ export const SourcesPage: React.FC = () => {
       if (!initialRepo) {
         void loadSeafileRepoList();
       } else {
-        void loadDirectory('/', initialRepo);
+        void loadDirectory(defaultDir, initialRepo, defaultDir !== '/');
       }
+    } else if (activeSource.type === 'webdav') {
+      setActiveRepoId('');
+      setShowRepoPicker(false);
+      void loadDirectory(defaultDir, undefined, defaultDir !== '/');
     } else {
       setActiveRepoId('');
       setShowRepoPicker(false);
       void loadDirectory('/');
     }
-  }, [activeSource?.id]);
+  }, [activeSource?.id, activeSource?.repoId, activeSource?.rootPath]);
 
   const handleOpenRemoteFile = async (entry: RemoteEntry, mode: 'direct' | 'import') => {
     if (!activeSource || activeSource.type === 'memos') return;
@@ -587,6 +603,38 @@ export const SourcesPage: React.FC = () => {
                       className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-600 text-[11px] font-semibold shrink-0"
                     >
                       切换库
+                    </button>
+                  )}
+                  {(activeSource.type === 'seafile' || activeSource.type === 'webdav') && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const normPath = normalizeRemotePath(currentPath);
+                        await saveSource({
+                          ...activeSource,
+                          repoId:
+                            activeSource.type === 'seafile'
+                              ? effectiveRepoId || activeSource.repoId
+                              : activeSource.repoId,
+                          rootPath: normPath,
+                          updatedAt: new Date().toISOString(),
+                        });
+                        showToast(`已设为默认进入目录：${normPath}`);
+                      }}
+                      className="p-2 rounded-xl hover:bg-black/5"
+                      title="将当前目录设为默认进入目录"
+                      aria-label="设为默认目录"
+                    >
+                      <Home
+                        className={`w-4 h-4 ${
+                          normalizeRemotePath(activeSource.rootPath || '/') ===
+                            normalizeRemotePath(currentPath) &&
+                          (activeSource.type !== 'seafile' ||
+                            (activeSource.repoId || '') === (effectiveRepoId || ''))
+                            ? 'text-amber-500'
+                            : 'opacity-70'
+                        }`}
+                      />
                     </button>
                   )}
                   <button
