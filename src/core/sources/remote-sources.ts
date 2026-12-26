@@ -144,6 +144,7 @@ export interface RemoteSourceAdapter {
     bytes: Uint8Array,
     opts: { etag?: string; create?: boolean; signal?: AbortSignal }
   ): Promise<{ conflict: boolean; etag?: string | null }>;
+  deleteFile?(path: string, opts?: { signal?: AbortSignal }): Promise<{ deleted: boolean }>;
 }
 
 async function parseSeafileLink(res: HttpResponseLike): Promise<string> {
@@ -317,6 +318,27 @@ export class SeafileSource implements RemoteSourceAdapter {
       throw new Error('Invalid Seafile upload response');
     }
     return { conflict: result[0].name !== name };
+  }
+
+  async deleteFile(
+    path: string,
+    { signal }: { signal?: AbortSignal } = {}
+  ): Promise<{ deleted: boolean }> {
+    const p = safePath(path);
+    if (p === '/') throw new Error('Cannot delete repository root');
+    const u = new URL(this.base.href.replace(/\/$/, '') + `/api2/repos/${this.repoId}/file/`);
+    u.searchParams.set('p', pathJoin(this.root, p));
+    const res = await this.fetcher(u.href, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Token ${this.token}`,
+        Accept: 'application/json',
+      },
+      signal,
+    });
+    if (res.status === 200 || res.status === 204) return { deleted: true };
+    if (res.status === 404) return { deleted: false };
+    throw new Error(`Seafile delete failed (HTTP ${res.status})`);
   }
 }
 
@@ -512,6 +534,21 @@ export class WebDavSource implements RemoteSourceAdapter {
       throw new Error(`WebDAV PUT failed (HTTP ${res.status})`);
     }
     return { conflict: false, etag: res.headers.get('etag') };
+  }
+
+  async deleteFile(
+    path: string,
+    { signal }: { signal?: AbortSignal } = {}
+  ): Promise<{ deleted: boolean }> {
+    const p = safePath(path);
+    if (p === '/') throw new Error('Cannot delete WebDAV root');
+    const res = await this.request(p, {
+      method: 'DELETE',
+      signal,
+    });
+    if (res.status === 200 || res.status === 204) return { deleted: true };
+    if (res.status === 404) return { deleted: false };
+    throw new Error(`WebDAV delete failed (HTTP ${res.status})`);
   }
 }
 

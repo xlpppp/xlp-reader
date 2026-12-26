@@ -91,6 +91,46 @@ export const LibraryPage: React.FC = () => {
   const [importLabel, setImportLabel] = useState('');
   const [showStats, setShowStats] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<BookRecord[]>([]);
+  const [deleting, setDeleting] = useState(false);
+
+  const hasDeletableRemote = (b: BookRecord) =>
+    Boolean(
+      (b.sourceRef &&
+        (b.sourceRef.sourceType === 'seafile' || b.sourceRef.sourceType === 'webdav')) ||
+        b.cloudOffload
+    );
+
+  const executeDeleteTargets = async (mode: 'library-only' | 'local-file' | 'remote-too') => {
+    if (!deleteTargets.length || deleting) return;
+    setDeleting(true);
+    let totalRemoteDeleted = 0;
+    const allRemoteErrors: string[] = [];
+    const count = deleteTargets.length;
+    try {
+      for (const target of deleteTargets) {
+        const res = await deleteBook(target.id, {
+          deleteLocalFile: mode !== 'library-only',
+          deleteRemoteFile: mode === 'remote-too',
+        });
+        totalRemoteDeleted += res.remoteDeleted;
+        allRemoteErrors.push(...res.remoteErrors);
+      }
+      setSelectedIds((prev) => prev.filter((id) => !deleteTargets.some((t) => t.id === id)));
+      setDeleteTargets([]);
+      if (mode === 'library-only') {
+        showToast(`已从书库移除 ${count} 本书（保留本地与远程文件）`);
+      } else if (mode === 'local-file') {
+        showToast(`已删除 ${count} 本书及本地文件`);
+      } else if (allRemoteErrors.length > 0) {
+        showToast(`已删除 ${count} 本书（远程删除成功 ${totalRemoteDeleted}，失败 ${allRemoteErrors.length}）`);
+      } else {
+        showToast(`已彻底删除 ${count} 本书及本地/远程文件（远程删除 ${totalRemoteDeleted} 个）`);
+      }
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const visibleBooks = useMemo(
     () => books.filter((b) => !isBookHidden(b, privacyConfig)),
@@ -557,6 +597,18 @@ export const LibraryPage: React.FC = () => {
               >
                 应用分类 / 标签
               </button>
+              <button
+                type="button"
+                disabled={selectedIds.length === 0}
+                onClick={() => {
+                  const targets = visibleBooks.filter((b) => selectedIds.includes(b.id));
+                  if (targets.length) setDeleteTargets(targets);
+                }}
+                className="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-600 font-semibold flex items-center gap-1 disabled:opacity-40 shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                删除
+              </button>
               {selectedIds.length === 1 && (
                 <button
                   type="button"
@@ -659,6 +711,20 @@ export const LibraryPage: React.FC = () => {
                         className={`w-3.5 h-3.5 ${book.favorite ? 'fill-rose-500 text-rose-500' : ''}`}
                       />
                     </button>
+                    {!batchMode && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteTargets([book]);
+                        }}
+                        className="absolute bottom-2 right-1.5 p-1.5 rounded-full bg-black/35 backdrop-blur-sm text-white/85 hover:text-rose-400"
+                        aria-label="删除书籍"
+                        title="删除书籍"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
                     <div className="absolute inset-x-0 bottom-0 h-1 bg-black/25">
                       <div className="h-full bg-amber-400" style={{ width: `${pct}%` }} />
                     </div>
@@ -739,11 +805,10 @@ export const LibraryPage: React.FC = () => {
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (window.confirm(`确认从本地书架移除《${book.title}》？`)) {
-                          void deleteBook(book.id);
-                        }
+                        setDeleteTargets([book]);
                       }}
                       className="p-2 rounded-full hover:bg-red-500/10 text-neutral-400 hover:text-red-500"
+                      aria-label="删除书籍"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -787,6 +852,83 @@ export const LibraryPage: React.FC = () => {
 
       <ReadingStatsDashboard open={showStats} onClose={() => setShowStats(false)} />
       <ReadingHistoryModal open={showHistory} onClose={() => setShowHistory(false)} />
+
+      {/* Delete Book(s) Confirmation Modal (Library Only / Local File / Remote File) */}
+      {deleteTargets.length > 0 && (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-3xl bg-[var(--app-surface)] text-[var(--app-text)] border border-[var(--app-border)] shadow-2xl p-5 space-y-4">
+            <div className="space-y-1">
+              <div className="text-base font-bold flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-rose-500" />
+                {deleteTargets.length === 1
+                  ? `删除《${deleteTargets[0].title}》`
+                  : `批量删除 ${deleteTargets.length} 本书`}
+              </div>
+              <p className="text-xs opacity-65">
+                请选择删除范围。仅移除书库不会影响本地或网盘原件；删除远程文件不可恢复，请谨慎操作。
+              </p>
+              {deleteTargets.some(hasDeletableRemote) && (
+                <div className="mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] space-y-0.5">
+                  <div className="font-semibold text-amber-600">关联的远程源文件（支持删除）：</div>
+                  {deleteTargets
+                    .filter(hasDeletableRemote)
+                    .slice(0, 3)
+                    .map((b) => (
+                      <div key={b.id} className="font-mono opacity-75 truncate">
+                        • {b.sourceRef?.path || b.cloudOffload?.remotePath}
+                      </div>
+                    ))}
+                  {deleteTargets.filter(hasDeletableRemote).length > 3 && (
+                    <div className="opacity-60">
+                      等共 {deleteTargets.filter(hasDeletableRemote).length} 个远程文件
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void executeDeleteTargets('library-only')}
+                className="w-full py-2.5 px-4 rounded-xl border border-[var(--app-border)] font-semibold text-left flex items-center justify-between hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-50"
+              >
+                <span>仅从书库移除</span>
+                <span className="text-[10px] opacity-55">保留本地与远程文件</span>
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void executeDeleteTargets('local-file')}
+                className="w-full py-2.5 px-4 rounded-xl bg-amber-600 text-white font-semibold text-left flex items-center justify-between disabled:opacity-50"
+              >
+                <span>删除书库与本地文件</span>
+                <span className="text-[10px] opacity-85">不影响远程源</span>
+              </button>
+              {deleteTargets.some(hasDeletableRemote) && (
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => void executeDeleteTargets('remote-too')}
+                  className="w-full py-2.5 px-4 rounded-xl bg-rose-600 text-white font-semibold text-left flex items-center justify-between disabled:opacity-50"
+                >
+                  <span>同时删除远程源文件</span>
+                  <span className="text-[10px] opacity-85">Seafile / WebDAV 永久删除</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTargets([])}
+                className="w-full py-2 rounded-xl text-center opacity-65 font-medium"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

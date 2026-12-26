@@ -213,7 +213,10 @@ export interface AppStoreState extends PersistedData {
     sourceRef?: BookSourceRef
   ): Promise<BookRecord>;
   getBookBytes(bookId: string): Promise<Uint8Array | null>;
-  deleteBook(bookId: string): Promise<void>;
+  deleteBook(
+    bookId: string,
+    options?: { deleteLocalFile?: boolean; deleteRemoteFile?: boolean }
+  ): Promise<{ remoteDeleted: number; remoteErrors: string[] }>;
   toggleFavorite(bookId: string): void;
   updateBookMeta(
     bookId: string,
@@ -823,15 +826,77 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     return null;
   },
 
-  async deleteBook(bookId) {
-    await deleteBinaryFile(`books/${bookId}.bin`);
+  async deleteBook(bookId, options = {}) {
+    const { deleteLocalFile = true, deleteRemoteFile = false } = options;
+    const state = get();
+    const book = state.books.find((b) => b.id === bookId);
+    let remoteDeleted = 0;
+    const remoteErrors: string[] = [];
+
+    if (deleteRemoteFile && book) {
+      // 1. Delete original remote source file (Seafile / WebDAV) if supported
+      if (
+        book.sourceRef &&
+        (book.sourceRef.sourceType === 'seafile' || book.sourceRef.sourceType === 'webdav')
+      ) {
+        const src = state.sources.find((s) => s.id === book.sourceRef!.sourceId);
+        if (src) {
+          try {
+            const secret = await state.getSourceSecret(src.id);
+            const effectiveRepoId =
+              src.type === 'seafile' ? book.sourceRef.repoId || src.repoId : undefined;
+            const adapter = createRemoteAdapter(src, secret, undefined, effectiveRepoId);
+            if (adapter.deleteFile) {
+              const res = await adapter.deleteFile(book.sourceRef.path);
+              if (res.deleted) remoteDeleted++;
+            }
+          } catch (err) {
+            remoteErrors.push(
+              `远程源文件删除失败 (${book.sourceRef.path}): ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            );
+          }
+        }
+      }
+
+      // 2. Also delete cloudOffload cache copy if present
+      if (book.cloudOffload) {
+        const cSrc = state.sources.find((s) => s.id === book.cloudOffload!.sourceId);
+        if (cSrc) {
+          try {
+            const secret = await state.getSourceSecret(cSrc.id);
+            const effectiveRepoId =
+              cSrc.type === 'seafile' ? book.cloudOffload.repoId || cSrc.repoId : undefined;
+            const adapter = createRemoteAdapter(cSrc, secret, undefined, effectiveRepoId);
+            if (adapter.deleteFile) {
+              const res = await adapter.deleteFile(book.cloudOffload.remotePath);
+              if (res.deleted) remoteDeleted++;
+            }
+          } catch (err) {
+            remoteErrors.push(
+              `云端缓存删除失败 (${book.cloudOffload.remotePath}): ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            );
+          }
+        }
+      }
+    }
+
+    if (deleteLocalFile) {
+      await deleteBinaryFile(`books/${bookId}.bin`);
+    }
+
     set((s) => ({
       books: s.books.filter((b) => b.id !== bookId),
       bookmarks: s.bookmarks.filter((bm) => bm.bookId !== bookId),
       annotations: s.annotations.filter((an) => an.bookId !== bookId),
+      readingHistory: s.readingHistory.filter((h) => h.bookId !== bookId && h.id !== bookId),
       openBookId: s.openBookId === bookId ? null : s.openBookId,
     }));
     await get().persist();
+    return { remoteDeleted, remoteErrors };
   },
 
   toggleFavorite(bookId) {

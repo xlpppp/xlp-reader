@@ -9,7 +9,7 @@ import {
 } from '../src/core/privacy/hidden-dirs';
 import { READER_THEMES } from '../src/i18n/themes';
 import { extractFontDisplayName } from '../src/core/engines/font-name';
-import { SeafileSource } from '../src/core/sources/remote-sources';
+import { SeafileSource, WebDavSource } from '../src/core/sources/remote-sources';
 import type { BookRecord, PrivacyConfig, ReadingHistoryItem } from '../src/core/types';
 
 describe('v1.6.0 hidden remote directories (zero-trace privacy)', () => {
@@ -200,5 +200,42 @@ describe('v1.6.0 hidden remote directories (zero-trace privacy)', () => {
 
     expect(extractFontDisplayName(buf, 'LXGWWenKai-Regular.ttf')).toBe('霞鹜文楷');
     expect(extractFontDisplayName(new Uint8Array([0x77, 0x4f, 0x46, 0x32]), 'MyFont.woff2')).toBe('MyFont');
+  });
+
+  it('supports Seafile and WebDAV deleteFile API for remote file removal', async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    const mockFetcher = async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: (init?.method || 'GET').toUpperCase() });
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        arrayBuffer: async () => new ArrayBuffer(0),
+        text: async () => '"success"',
+        json: async () => 'success',
+      };
+    };
+
+    const sf = new SeafileSource({
+      baseUrl: 'https://seafile.example.com',
+      repoId: '11111111-2222-3333-4444-555555555555',
+      token: 'tok',
+      fetcher: mockFetcher as never,
+    });
+    const sfRes = await sf.deleteFile('/Ebook/test.epub');
+    expect(sfRes.deleted).toBe(true);
+    expect(calls[0].method).toBe('DELETE');
+    expect(calls[0].url).toContain('/api2/repos/11111111-2222-3333-4444-555555555555/file/');
+
+    const wd = new WebDavSource({
+      baseUrl: 'https://dav.example.com/books/',
+      username: 'u',
+      password: 'p',
+      fetcher: mockFetcher as never,
+    });
+    const wdRes = await wd.deleteFile('/novel/ch1.txt');
+    expect(wdRes.deleted).toBe(true);
+    expect(calls[1].method).toBe('DELETE');
+    expect(calls[1].url).toBe('https://dav.example.com/books/novel/ch1.txt');
   });
 });
