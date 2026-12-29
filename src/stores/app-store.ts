@@ -40,6 +40,7 @@ import type {
   BookSourceRef,
   CacheOffloadConfig,
   CleaningRule,
+  ClonedVoiceRecord,
   CloudOffloadRef,
   ContentCleaningConfig,
   CustomFontRecord,
@@ -98,6 +99,7 @@ interface PersistedData {
   offloadedAudioMap: Record<string, CloudOffloadRef>;
   cacheOffloadConfig: CacheOffloadConfig;
   customFonts: CustomFontRecord[];
+  clonedVoices: ClonedVoiceRecord[];
 }
 
 const DEFAULT_CACHE_OFFLOAD_CONFIG: CacheOffloadConfig = {
@@ -295,6 +297,9 @@ export interface AppStoreState extends PersistedData {
   toggleFavoriteDir(sourceId: string, dirPath: string): void;
   saveProvider(profile: ProviderProfile, secret?: string): Promise<void>;
   deleteProvider(id: string): Promise<void>;
+  upsertClonedVoices(items: ClonedVoiceRecord[]): void;
+  removeClonedVoice(voiceId: string): void;
+  reconcileClonedVoices(fetched: ClonedVoiceRecord[], checkedModels: string[]): void;
   setActiveAiProvider(id: string): void;
   setActiveTtsProvider(id: string): void;
   getSourceSecret(id: string): Promise<string>;
@@ -317,6 +322,7 @@ export interface AppStoreState extends PersistedData {
       ttsPronunciationRules?: TtsPronunciationRule[];
       vocabulary?: VocabularyItem[];
       readingStats?: ReadingStatsState;
+      clonedVoices?: ClonedVoiceRecord[];
       secrets?: Record<string, string>;
     },
     mode?: 'overwrite' | 'merge',
@@ -369,6 +375,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   offloadedAudioMap: {},
   cacheOffloadConfig: { ...DEFAULT_CACHE_OFFLOAD_CONFIG },
   customFonts: [],
+  clonedVoices: [],
 
   activeTab: 'library',
   openBookId: null,
@@ -459,6 +466,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             ...(parsed.cacheOffloadConfig || {}),
           },
           customFonts: Array.isArray(parsed.customFonts) ? parsed.customFonts : [],
+          clonedVoices: Array.isArray(parsed.clonedVoices) ? parsed.clonedVoices : [],
           hydrated: true,
         });
         for (const f of Array.isArray(parsed.customFonts) ? parsed.customFonts : []) {
@@ -528,6 +536,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       offloadedAudioMap: s.offloadedAudioMap,
       cacheOffloadConfig: s.cacheOffloadConfig,
       customFonts: s.customFonts,
+      clonedVoices: s.clonedVoices,
     };
     await writeKv(STATE_KEY, JSON.stringify(payload));
   },
@@ -1071,6 +1080,63 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await get().persist();
   },
 
+  upsertClonedVoices(items) {
+    set((s) => {
+      const map = new Map<string, ClonedVoiceRecord>(s.clonedVoices.map((v) => [v.id, v]));
+      for (const raw of items) {
+        if (!raw?.id?.trim()) continue;
+        const id = raw.id.trim();
+        const prev = map.get(id);
+        map.set(id, {
+          id,
+          model: String(raw.model || prev?.model || '').trim(),
+          label: String(raw.label || prev?.label || '').trim(),
+          status: String(raw.status || prev?.status || 'OK').trim(),
+          createdAt: Number(raw.createdAt || prev?.createdAt || Date.now()),
+        });
+      }
+      const next = Array.from(map.values())
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+        .slice(0, 200);
+      return { clonedVoices: next };
+    });
+    void get().persist();
+  },
+
+  removeClonedVoice(voiceId) {
+    const id = String(voiceId || '').trim();
+    set((s) => ({ clonedVoices: s.clonedVoices.filter((v) => v.id !== id) }));
+    void get().persist();
+  },
+
+  reconcileClonedVoices(fetched, checkedModels) {
+    const checked = new Set(checkedModels);
+    const fetchedIds = new Set(fetched.map((x) => x.id));
+    set((s) => {
+      const map = new Map<string, ClonedVoiceRecord>();
+      for (const v of s.clonedVoices) {
+        if (checked.has(v.model) && !fetchedIds.has(v.id)) continue;
+        map.set(v.id, v);
+      }
+      for (const f of fetched) {
+        const prev = map.get(f.id);
+        map.set(f.id, {
+          id: f.id,
+          model: f.model || prev?.model || '',
+          label: f.label || prev?.label || '',
+          status: f.status || prev?.status || 'OK',
+          createdAt: f.createdAt || prev?.createdAt || Date.now(),
+        });
+      }
+      return {
+        clonedVoices: Array.from(map.values())
+          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+          .slice(0, 200),
+      };
+    });
+    void get().persist();
+  },
+
   setActiveAiProvider(id) {
     set({ activeAiProviderId: id });
     void get().persist();
@@ -1303,6 +1369,15 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           presets: sel.presets && merged.presets.length ? merged.presets : s.presets,
           sources: sel.sources ? merged.sources : s.sources,
           providers: sel.providers ? merged.providers : s.providers,
+          clonedVoices: sel.providers && snapshot.clonedVoices?.length
+            ? (() => {
+                const map = new Map(s.clonedVoices.map((v) => [v.id, v]));
+                for (const rv of snapshot.clonedVoices) {
+                  if (!map.has(rv.id)) map.set(rv.id, rv);
+                }
+                return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 200);
+              })()
+            : s.clonedVoices,
           vocabulary: sel.rules ? merged.vocabulary : s.vocabulary,
           cleaningConfig: sel.rules
             ? mergeCleaning(s.cleaningConfig, snapshot.cleaningConfig)

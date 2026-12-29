@@ -5,6 +5,7 @@ import type {
   BackupConfig,
   BookmarkRecord,
   BookRecord,
+  ClonedVoiceRecord,
   ContentCleaningConfig,
   CustomFontRecord,
   ProviderProfile,
@@ -475,6 +476,7 @@ export interface FullBackupSnapshot {
   vocabulary?: VocabularyItem[];
   readingStats?: ReadingStatsState;
   customFonts?: CustomFontRecord[];
+  clonedVoices?: ClonedVoiceRecord[];
   secrets?: Record<string, string>;
 }
 
@@ -688,6 +690,20 @@ export function normalizeBackupSnapshot(raw: unknown): FullBackupSnapshot {
       addedAt: String(f.addedAt || createdAt),
     }));
 
+  // 3d. Desktop Custom Cloned Voices (xlp-local-cloned-voices-v1)
+  const rawClonedVoices = Array.isArray(obj.clonedVoices)
+    ? (obj.clonedVoices as Array<Record<string, unknown>>)
+    : safeJsonParse<Array<Record<string, unknown>>>(ls['xlp-local-cloned-voices-v1'], []);
+  const clonedVoices: ClonedVoiceRecord[] = rawClonedVoices
+    .filter((v) => v && typeof v.id === 'string' && v.id.trim() && typeof v.model === 'string')
+    .map((v) => ({
+      id: String(v.id).trim(),
+      model: String(v.model).trim(),
+      label: typeof v.label === 'string' ? v.label.trim() : '',
+      status: typeof v.status === 'string' ? v.status.trim() : 'OK',
+      createdAt: Number(v.createdAt || Date.now()),
+    }));
+
   // 4. Cleaning Rules, Subscriptions, TTS Pronunciation & Vocabulary
   const topCleaning = obj.cleaningConfig as ContentCleaningConfig | undefined;
   const lsCleaning = safeJsonParse<ContentCleaningConfig | undefined>(
@@ -835,6 +851,7 @@ export function normalizeBackupSnapshot(raw: unknown): FullBackupSnapshot {
     ttsPronunciationRules,
     vocabulary,
     customFonts,
+    clonedVoices,
     secrets,
   };
 }

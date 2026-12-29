@@ -28,8 +28,8 @@ export const RECOMMENDED_MODELS: Record<string, string[]> = {
     'MiniMax/speech-02-turbo',
     'MiniMax/speech-02-hd',
   ],
-  'dashscope-cosyvoice': ['cosyvoice-v3-flash', 'cosyvoice-v3-plus', 'cosyvoice-v2', 'cosyvoice-v1'],
-  'dashscope-qwen-tts': ['qwen3-tts-flash', 'qwen-tts'],
+  'dashscope-cosyvoice': ['cosyvoice-v3.5-plus', 'cosyvoice-v3.5-flash', 'cosyvoice-v3-flash', 'cosyvoice-v3-plus', 'cosyvoice-v2', 'cosyvoice-v1'],
+  'dashscope-qwen-tts': ['qwen3-tts-vc-2026-01-22', 'qwen3-tts-flash', 'qwen-tts'],
   'gemini-tts': ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'],
   'openai-tts': ['tts-1', 'tts-1-hd', 'gpt-4o-mini-tts'],
   system: ['system-default'],
@@ -709,4 +709,223 @@ export function splitTextIntoSpeechSegments(text: string, maxChars = 420): strin
   }
   if (buf.trim()) segments.push(buf.trim());
   return segments;
+}
+
+
+// ---------- Alibaba Bailian Voice Cloning (Qwen-TTS-VC Local Base64 + CosyVoice HTTPS URL) ----------
+
+export const BAILIAN_VOICE_CUSTOMIZATION_URL =
+  'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization';
+
+export const BAILIAN_CLONE_MODELS = [
+  'qwen3-tts-vc-2026-01-22',
+  'cosyvoice-v3.5-plus',
+  'cosyvoice-v3.5-flash',
+  'cosyvoice-v3-plus',
+  'cosyvoice-v3-flash',
+] as const;
+
+export function isQwenVcModel(model: string): boolean {
+  return /^qwen3-tts-vc/i.test(String(model || '').trim());
+}
+
+export function normalizePublicAudioUrl(rawUrl: string): string {
+  const u = new URL(String(rawUrl || '').trim());
+  if (u.protocol !== 'https:') {
+    throw new Error('CosyVoice 声音复刻需要公网 HTTPS 音频下载直链 URL');
+  }
+  if (/^\/f\/[a-z0-9]+\/?$/i.test(u.pathname) && !u.searchParams.has('dl')) {
+    u.searchParams.set('dl', '1');
+  }
+  return u.href;
+}
+
+async function dashScopeCustomPost(
+  apiKey: string,
+  body: Record<string, unknown>,
+  opts: { signal?: AbortSignal; fetcher?: FetcherFn } = {}
+): Promise<Record<string, unknown>> {
+  const key = apiKey.trim();
+  if (!key || /[\r\n]/.test(key)) throw new Error('请先填写有效的阿里云百炼 API Key');
+  const fetcher = opts.fetcher || nativeFetch;
+  const res = await fetcher(BAILIAN_VOICE_CUSTOMIZATION_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+    signal: opts.signal,
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const j = await res.json<{ code?: string; message?: string; error?: { message?: string } }>();
+      detail = [j?.code, j?.message, j?.error?.message].filter(Boolean).join(': ');
+    } catch {
+      detail = (await res.text().catch(() => '')).slice(0, 180);
+    }
+    throw new Error(detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status}`);
+  }
+  const result = await res.json<Record<string, unknown>>();
+  if (result?.code) throw new Error(String(result.message || result.code));
+  return result;
+}
+
+export async function createBailianCustomVoice(params: {
+  apiKey: string;
+  targetModel: string;
+  preferredName?: string;
+  audioDataUri?: string;
+  audioUrl?: string;
+  signal?: AbortSignal;
+  fetcher?: FetcherFn;
+}): Promise<{ voiceId: string; status: string; targetModel: string }> {
+  const cleanName =
+    String(params.preferredName || 'mybook')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 16) || 'mybook';
+  const targetModel = String(params.targetModel || '').trim();
+  if (!targetModel) throw new Error('请选择复刻目标模型');
+
+  if (isQwenVcModel(targetModel)) {
+    const uri = String(params.audioDataUri || '').trim();
+    if (!/^data:audio\/(?:wav|x-wav|mpeg|mp3|mp4|m4a);base64,[A-Za-z0-9+/=\s]+$/i.test(uri)) {
+      throw new Error('请选择有效的 WAV / MP3 / M4A 本地音频文件');
+    }
+    const result = await dashScopeCustomPost(
+      params.apiKey,
+      {
+        model: 'qwen-voice-enrollment',
+        input: {
+          action: 'create',
+          target_model: targetModel,
+          preferred_name: cleanName,
+          audio: { data: uri },
+        },
+      },
+      { signal: params.signal, fetcher: params.fetcher }
+    );
+    const out = (result.output || {}) as Record<string, unknown>;
+    const voiceId = String(out.voice || out.voice_id || '').trim();
+    if (!voiceId) throw new Error('百炼未返回新音色 ID');
+    return { voiceId, status: 'OK', targetModel };
+  }
+
+  const directUrl = normalizePublicAudioUrl(params.audioUrl || '');
+  const prefix = cleanName.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 10) || 'voice';
+  const result = await dashScopeCustomPost(
+    params.apiKey,
+    {
+      model: 'voice-enrollment',
+      input: {
+        action: 'create_voice',
+        target_model: targetModel,
+        prefix,
+        url: directUrl,
+      },
+    },
+    { signal: params.signal, fetcher: params.fetcher }
+  );
+  const out = (result.output || {}) as Record<string, unknown>;
+  const voiceId = String(out.voice_id || '').trim();
+  if (!voiceId) throw new Error('百炼未返回新音色 ID');
+  return { voiceId, status: 'DEPLOYING', targetModel };
+}
+
+export async function queryBailianCustomVoice(params: {
+  apiKey: string;
+  voiceId: string;
+  signal?: AbortSignal;
+  fetcher?: FetcherFn;
+}): Promise<{ voiceId: string; status: string }> {
+  const result = await dashScopeCustomPost(
+    params.apiKey,
+    {
+      model: 'voice-enrollment',
+      input: { action: 'query_voice', voice_id: params.voiceId },
+    },
+    { signal: params.signal, fetcher: params.fetcher }
+  );
+  const out = (result.output || {}) as Record<string, unknown>;
+  return { voiceId: params.voiceId, status: String(out.status || 'UNKNOWN') };
+}
+
+export async function listBailianCustomVoices(params: {
+  apiKey: string;
+  targetModel: string;
+  page?: number;
+  signal?: AbortSignal;
+  fetcher?: FetcherFn;
+}): Promise<Array<{ id: string; model: string; status: string }>> {
+  const qwenVc = isQwenVcModel(params.targetModel);
+  const payload = qwenVc
+    ? { model: 'qwen-voice-enrollment', input: { action: 'list', page_size: 20, page_index: params.page || 0 } }
+    : { model: 'voice-enrollment', input: { action: 'list_voice', page_size: 20, page_index: params.page || 0 } };
+  const result = await dashScopeCustomPost(params.apiKey, payload, {
+    signal: params.signal,
+    fetcher: params.fetcher,
+  });
+  const out = (result.output || {}) as Record<string, unknown>;
+  const rows = Array.isArray(out.voice_list) ? (out.voice_list as Array<Record<string, unknown>>) : [];
+  const voices: Array<{ id: string; model: string; status: string }> = [];
+  for (const row of rows) {
+    const id = String(qwenVc ? row.voice || row.voice_id || '' : row.voice_id || '').trim();
+    const rowModel = String(row.target_model || params.targetModel).trim();
+    if (!id || (row.target_model && rowModel !== params.targetModel)) continue;
+    voices.push({
+      id,
+      model: rowModel,
+      status: qwenVc ? 'OK' : String(row.status || 'OK'),
+    });
+  }
+  return voices;
+}
+
+export async function syncAllBailianCustomVoices(params: {
+  apiKey: string;
+  signal?: AbortSignal;
+  fetcher?: FetcherFn;
+}): Promise<{ voices: Array<{ id: string; model: string; status: string }>; checkedModels: string[] }> {
+  const voices: Array<{ id: string; model: string; status: string }> = [];
+  const checkedModels: string[] = [];
+  const seen = new Set<string>();
+  for (const model of BAILIAN_CLONE_MODELS) {
+    try {
+      const rows = await listBailianCustomVoices({
+        apiKey: params.apiKey,
+        targetModel: model,
+        signal: params.signal,
+        fetcher: params.fetcher,
+      });
+      checkedModels.push(model);
+      for (const r of rows) {
+        if (!seen.has(r.id)) {
+          seen.add(r.id);
+          voices.push(r);
+        }
+      }
+    } catch {
+      // Ignore models not activated on this account
+    }
+  }
+  return { voices, checkedModels };
+}
+
+export async function deleteBailianCustomVoice(params: {
+  apiKey: string;
+  targetModel: string;
+  voiceId: string;
+  signal?: AbortSignal;
+  fetcher?: FetcherFn;
+}): Promise<{ deleted: true; voiceId: string }> {
+  const qwenVc = isQwenVcModel(params.targetModel);
+  const payload = qwenVc
+    ? { model: 'qwen-voice-enrollment', input: { action: 'delete', voice: params.voiceId } }
+    : { model: 'voice-enrollment', input: { action: 'delete_voice', voice_id: params.voiceId } };
+  await dashScopeCustomPost(params.apiKey, payload, {
+    signal: params.signal,
+    fetcher: params.fetcher,
+  });
+  return { deleted: true, voiceId: params.voiceId };
 }

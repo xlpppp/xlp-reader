@@ -48,6 +48,7 @@ import {
 } from '../core/sync/sync-engine';
 import { RemoteTargetPickerModal } from '../components/RemoteTargetPickerModal';
 import { ReadingStatsDashboard } from '../components/ReadingStatsDashboard';
+import { BailianVoiceCloneCard } from '../components/BailianVoiceCloneCard';
 import {
   offloadLocalCacheToRemote,
   type OffloadProgress,
@@ -55,6 +56,7 @@ import {
 import {
   CHINESE_VOICES,
   defaultBaseUrlForProtocol,
+  isQwenVcModel,
   RECOMMENDED_MODELS,
   synthesizeSpeech,
 } from '../core/ai-tts/providers';
@@ -104,6 +106,7 @@ export const SettingsPage: React.FC = () => {
     offloadedAudioMap,
     cacheOffloadConfig,
     customFonts,
+    clonedVoices,
     setLocale,
     setAppTheme,
     setAppSkin,
@@ -120,6 +123,9 @@ export const SettingsPage: React.FC = () => {
     getSourceSecret,
     saveProvider,
     deleteProvider,
+    upsertClonedVoices,
+    removeClonedVoice,
+    reconcileClonedVoices,
     setActiveAiProvider,
     setActiveTtsProvider,
     getProviderSecret,
@@ -684,6 +690,7 @@ export const SettingsPage: React.FC = () => {
           vocabulary,
           readingStats,
           customFonts,
+          clonedVoices,
           secrets,
         },
         readBookBytes: (id) => readBinaryFile(`books/${id}.bin`),
@@ -1813,8 +1820,8 @@ export const SettingsPage: React.FC = () => {
                 ) : (
                   <>
                     <option value="dashscope-minimax">阿里云百炼 MiniMax (speech-2.8-turbo/hd)</option>
-                    <option value="dashscope-cosyvoice">阿里云百炼 CosyVoice (v3-flash / v3-plus)</option>
-                    <option value="dashscope-qwen-tts">阿里云百炼 Qwen3-TTS</option>
+                    <option value="dashscope-cosyvoice">阿里云百炼 CosyVoice (v3.5 / v3 含复刻)</option>
+                    <option value="dashscope-qwen-tts">阿里云百炼 Qwen3-TTS (含声音复刻 VC)</option>
                     <option value="gemini-tts">Google Gemini TTS</option>
                     <option value="openai-tts">OpenAI 兼容 / 本地大模型 TTS</option>
                     <option value="system">本机系统语音 (免费离线)</option>
@@ -1862,18 +1869,38 @@ export const SettingsPage: React.FC = () => {
                 </div>
               </div>
 
-              {provPurpose === 'tts' && (CHINESE_VOICES[provProtocol]?.length || 0) > 0 && (
-                <select
-                  value={provVoice}
-                  onChange={(e) => setProvVoice(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
-                >
-                  {CHINESE_VOICES[provProtocol].map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
+              {provPurpose === 'tts' && (
+                <div className="space-y-1.5">
+                  <input
+                    type="text"
+                    value={provVoice}
+                    onChange={(e) => setProvVoice(e.target.value)}
+                    placeholder="音色 ID（可从下方下拉选择预置或已复刻音色）"
+                    className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                  />
+                  {((CHINESE_VOICES[provProtocol]?.length || 0) > 0 || clonedVoices.length > 0) && (
+                    <select
+                      value={provVoice}
+                      onChange={(e) => setProvVoice(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
+                    >
+                      <option value="">— 下拉选择预置或已复刻音色 —</option>
+                      {(provProtocol === 'dashscope-cosyvoice' || provProtocol === 'dashscope-qwen-tts') &&
+                        clonedVoices
+                          .filter((v) => !provModel || v.model === provModel)
+                          .map((v) => (
+                            <option key={`vc:${v.id}`} value={v.id}>
+                              ★ 复刻 · {v.label ? `${v.label} · ` : ''}{v.id}
+                            </option>
+                          ))}
+                      {(CHINESE_VOICES[provProtocol] || []).map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
               )}
 
               {provProtocol !== 'system' && (
@@ -1896,10 +1923,12 @@ export const SettingsPage: React.FC = () => {
                     </div>
                   )}
                   <input
-                    type="password"
+                    type="text"
+                    autoComplete="off"
+                    spellCheck={false}
                     value={provKey}
                     onChange={(e) => setProvKey(e.target.value)}
-                    placeholder="API Key（存入原生安全存储）"
+                    placeholder="API Key（明文显示，可直接编辑，存入原生安全存储）"
                     className="w-full px-3 py-2 rounded-xl bg-black/5 dark:bg-white/5 text-xs outline-none"
                   />
                 </div>
@@ -1926,6 +1955,28 @@ export const SettingsPage: React.FC = () => {
                 </button>
               </div>
             </section>
+
+            {/* Bailian Voice Cloning & Saved Custom Voices (Bidirectional Sync with Desktop) */}
+            <BailianVoiceCloneCard
+              apiKey={provKey}
+              seafileSources={sources.filter((s) => s.type === 'seafile')}
+              getSourceSecret={getSourceSecret}
+              clonedVoices={clonedVoices}
+              onUpsertVoices={upsertClonedVoices}
+              onRemoveVoice={removeClonedVoice}
+              onReconcileVoices={reconcileClonedVoices}
+              onApplyVoice={(model, voiceId) => {
+                const proto: ProviderProfile['protocol'] = isQwenVcModel(model)
+                  ? 'dashscope-qwen-tts'
+                  : 'dashscope-cosyvoice';
+                setProvPurpose('tts');
+                setProvProtocol(proto);
+                setProvUrl(defaultBaseUrlForProtocol(proto));
+                setProvModel(model);
+                setProvVoice(voiceId);
+              }}
+              showToast={showToast}
+            />
 
             {/* Saved Providers */}
             <div className="space-y-2">

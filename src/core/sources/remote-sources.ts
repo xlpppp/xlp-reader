@@ -340,6 +340,100 @@ export class SeafileSource implements RemoteSourceAdapter {
     if (res.status === 404) return { deleted: false };
     throw new Error(`Seafile delete failed (HTTP ${res.status})`);
   }
+
+  async createPublicDownloadLink(
+    path: string,
+    { signal }: { signal?: AbortSignal } = {}
+  ): Promise<{ url: string; path: string }> {
+    const p = safePath(path);
+    const fullPath = pathJoin(this.root, p);
+    const endpoint = new URL(this.base.href.replace(/\/$/, '') + '/api/v2.1/share-links/');
+    const res = await this.fetcher(endpoint.href, {
+      method: 'POST',
+      headers: {
+        Authorization: `Token ${this.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        repo_id: this.repoId,
+        path: fullPath,
+        permissions: { can_edit: false, can_download: true },
+      }),
+      signal,
+    });
+    let link = '';
+    if (res.ok) {
+      const data = await res.json<{ link?: string; token?: string }>();
+      link = String(data?.link || '').trim();
+      if (!link && data?.token) {
+        link = new URL(`/f/${encodeURIComponent(String(data.token))}/`, this.base).href;
+      }
+    } else if (res.status === 400) {
+      const q = new URL(endpoint.href);
+      q.searchParams.set('repo_id', this.repoId);
+      q.searchParams.set('path', fullPath);
+      const listRes = await this.fetcher(q.href, {
+        headers: {
+          Authorization: `Token ${this.token}`,
+          Accept: 'application/json',
+        },
+        signal,
+      });
+      if (listRes.ok) {
+        const rows = await listRes.json<Array<{ link?: string; token?: string }>>();
+        const match = Array.isArray(rows) ? rows.find((r) => r?.link || r?.token) : null;
+        if (match?.link) link = String(match.link).trim();
+        else if (match?.token) {
+          link = new URL(`/f/${encodeURIComponent(String(match.token))}/`, this.base).href;
+        }
+      }
+    }
+    if (!link) throw new Error(`Seafile 生成分享链接失败 (HTTP ${res.status})`);
+    const u = httpsUrl(link, { allowLocalHttp: true });
+    if (/^\/f\/[a-z0-9]+\/?$/i.test(u.pathname) && !u.searchParams.has('dl')) {
+      u.searchParams.set('dl', '1');
+    }
+    return { url: u.href, path: fullPath };
+  }
+}
+
+export async function uploadSeafilePublicAudio(params: {
+  baseUrl: string;
+  repoId: string;
+  token: string;
+  rootPath?: string;
+  fileOrigins?: string[];
+  dir?: string;
+  fileName?: string;
+  bytes: Uint8Array;
+  fetcher?: FetcherFn;
+  signal?: AbortSignal;
+}): Promise<{ url: string; path: string }> {
+  const src = new SeafileSource({
+    baseUrl: params.baseUrl,
+    repoId: params.repoId,
+    token: params.token,
+    rootPath: params.rootPath || '/',
+    fileOrigins: params.fileOrigins || [],
+    fetcher: params.fetcher,
+  });
+  const targetDir = safePath(params.dir || '/xlp-voice-samples');
+  if (targetDir !== '/') {
+    const folderName = targetDir.replace(/^\//, '');
+    const rootEntries = await src.list('/', params.signal);
+    if (!rootEntries.some((e) => e.kind === 'directory' && e.name.toLowerCase() === folderName.toLowerCase())) {
+      await src.createDirectory(targetDir, { signal: params.signal });
+    }
+  }
+  const cleanName =
+    String(params.fileName || 'sample.wav')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 80) || 'sample.wav';
+  const relPath = pathJoin(targetDir, cleanName);
+  const uploaded = await src.writeImmutable(relPath, params.bytes, { signal: params.signal });
+  if (uploaded?.conflict) throw new Error('Seafile 目标文件已存在，请重试');
+  return src.createPublicDownloadLink(relPath, { signal: params.signal });
 }
 
 export class WebDavSource implements RemoteSourceAdapter {

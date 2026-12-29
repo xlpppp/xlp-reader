@@ -366,6 +366,14 @@ export interface PrivacyConfig {
   hiddenDirs: HiddenRemoteDirRule[];
 }
 
+export interface ClonedVoiceRecord {
+  id: string;
+  model: string;
+  label?: string;
+  status?: string;
+  createdAt: number;
+}
+
 export interface CustomFontRecord {
   id: string;
   name: string;
